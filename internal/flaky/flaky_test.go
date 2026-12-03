@@ -158,6 +158,39 @@ func TestAnalyzeSingleKey(t *testing.T) {
 			wantFailures: [][2]int{{1, 1}},
 		},
 		{
+			name: "fail and pass in the same attempt are side-by-side jobs, not a retry",
+			execs: []Execution{
+				// Matrix legs with a static name share a key. Identical
+				// timestamps must not make one look like a copy of the other.
+				ex(1, 1, "failure", 5), ex(1, 1, "success", 5),
+			},
+			want: Stats{Commits: 1, Executions: 2},
+		},
+		{
+			name: "same-attempt legs then a re-run of the failed leg",
+			execs: []Execution{
+				ex(1, 1, "failure", 4), ex(1, 1, "success", 5),
+				// Attempt 2 re-runs the failed leg and copies the passing one.
+				ex(1, 2, "success", 4), copyOf(ex(1, 1, "success", 5), 2),
+			},
+			want:         Stats{Commits: 1, FlakyCommits: 1, Executions: 3, Wasted: 4 * time.Minute},
+			wantFailures: [][2]int{{1, 1}},
+		},
+		{
+			name: "order follows start time, not run creation",
+			execs: func() []Execution {
+				// Run 1 fails, run 2 passes, then run 1 is re-run and fails
+				// again after run 2's pass.
+				pass := ex(2, 1, "success", 5)
+				late := ex(1, 2, "failure", 5)
+				late.Started = pass.Completed.Add(10 * time.Minute)
+				late.Completed = late.Started.Add(5 * time.Minute)
+				return []Execution{ex(1, 1, "failure", 6), pass, late}
+			}(),
+			want:         Stats{Commits: 1, FlakyCommits: 1, PassThenFail: 1, Executions: 3, Wasted: 6 * time.Minute},
+			wantFailures: [][2]int{{1, 1}},
+		},
+		{
 			name: "flake rate is per commit",
 			execs: []Execution{
 				ex(1, 1, "failure", 2), ex(1, 2, "success", 1),
@@ -300,5 +333,20 @@ func TestDuration(t *testing.T) {
 	e.Completed = e.Started.Add(-time.Second)
 	if got := e.Duration(); got != 0 {
 		t.Errorf("Duration() with completed before started = %v, want 0", got)
+	}
+}
+
+func TestAnalyzeKeepsJobIDs(t *testing.T) {
+	fail := ex(1, 1, "failure", 3)
+	fail.JobID = 42
+	fail.URL = "https://github.com/octo/widgets/actions/runs/1/job/42"
+
+	got := Analyze([]Execution{fail, ex(1, 2, "success", 3)})
+	if len(got) != 1 || len(got[0].Failures) != 1 {
+		t.Fatalf("Analyze() = %+v, want one flaky failure", got)
+	}
+	f := got[0].Failures[0]
+	if f.JobID != 42 || f.URL != fail.URL || f.SHA != "a" || f.Duration != 3*time.Minute {
+		t.Errorf("failure = %+v, want job 42 on commit a lasting 3m with its URL", f)
 	}
 }

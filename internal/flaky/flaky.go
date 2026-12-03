@@ -42,7 +42,10 @@ type Execution struct {
 	Conclusion string
 	Started    time.Time
 	Completed  time.Time
-	URL        string
+	// JobID is the GitHub job ID, which the logs endpoint takes. Zero when
+	// the execution is not a GitHub job.
+	JobID int64
+	URL   string
 }
 
 // Duration is the wall-clock time the execution took, or zero when the
@@ -93,6 +96,7 @@ func Classify(conclusion string) Outcome {
 // Failure is a failed execution that was followed by a pass on the same
 // commit.
 type Failure struct {
+	JobID     int64
 	RunID     int64
 	Attempt   int
 	SHA       string
@@ -181,16 +185,6 @@ func Analyze(execs []Execution) []Stats {
 func (s *Stats) add(group []Execution) {
 	slices.SortFunc(group, compareExecutions)
 
-	lastPass, firstPass := -1, -1
-	for i, e := range group {
-		if Classify(e.Conclusion) == Pass {
-			lastPass = i
-			if firstPass < 0 {
-				firstPass = i
-			}
-		}
-	}
-
 	s.Commits++
 	s.Executions += len(group)
 
@@ -199,11 +193,12 @@ func (s *Stats) add(group []Execution) {
 		if Classify(e.Conclusion) != Fail {
 			continue
 		}
-		if i < lastPass {
+		if passInOtherAttempt(e, group[i+1:]) {
 			flaky = true
 			d := e.Duration()
 			s.Wasted += d
 			s.Failures = append(s.Failures, Failure{
+				JobID:     e.JobID,
 				RunID:     e.RunID,
 				Attempt:   e.Attempt,
 				SHA:       e.SHA,
@@ -212,7 +207,7 @@ func (s *Stats) add(group []Execution) {
 				URL:       e.URL,
 			})
 		}
-		if firstPass >= 0 && i > firstPass {
+		if passInOtherAttempt(e, group[:i]) {
 			passThenFail = true
 		}
 	}
@@ -224,21 +219,46 @@ func (s *Stats) add(group []Execution) {
 	}
 }
 
-// compareExecutions orders executions of one commit by when they happened:
-// run creation time, then run, then attempt.
+// passInOtherAttempt reports whether execs holds a pass from an attempt
+// other than e's. Executions in the same attempt ran side by side, for
+// example matrix legs that share a static job name, so a pass among them is
+// not a retry of e. Groups are a handful of executions, so a linear scan per
+// failure is cheap.
+func passInOtherAttempt(e Execution, execs []Execution) bool {
+	for _, o := range execs {
+		if Classify(o.Conclusion) == Pass && (o.RunID != e.RunID || o.Attempt != e.Attempt) {
+			return true
+		}
+	}
+	return false
+}
+
+// compareExecutions orders executions of one commit by when they started.
+// Run creation time is not enough across runs: a re-run of an older run can
+// start after a newer run has finished.
 func compareExecutions(a, b Execution) int {
 	return cmp.Or(
-		a.RunCreated.Compare(b.RunCreated),
+		startTime(a).Compare(startTime(b)),
 		cmp.Compare(a.RunID, b.RunID),
 		cmp.Compare(a.Attempt, b.Attempt),
-		a.Started.Compare(b.Started),
 	)
+}
+
+// startTime is when e started, or its run's creation time if that is
+// unknown.
+func startTime(e Execution) time.Time {
+	if !e.Started.IsZero() {
+		return e.Started
+	}
+	return e.RunCreated
 }
 
 // dedupe removes the copies GitHub makes when only failed jobs are re-run.
 // The jobs that had already passed reappear in the new attempt with a new
 // ID but the same name, conclusion and timestamps. For each such set the
-// earliest attempt is kept.
+// earliest attempt is kept. Only an execution from another attempt can be a
+// copy: two jobs with the same name and timestamps in one attempt are
+// distinct jobs, such as matrix legs that share a static name.
 func dedupe(execs []Execution) []Execution {
 	type copyID struct {
 		key        Key
@@ -252,17 +272,19 @@ func dedupe(execs []Execution) []Execution {
 		return cmp.Compare(a.Attempt, b.Attempt)
 	})
 
-	seen := map[copyID]bool{}
+	firstAttempt := map[copyID]int{}
 	out := sorted[:0]
 	for _, e := range sorted {
 		// An execution without timestamps cannot be told apart from a copy,
 		// and it never ran anyway, so it is never treated as one.
 		if !e.Started.IsZero() && !e.Completed.IsZero() {
 			id := copyID{e.Key, e.RunID, e.Conclusion, e.Started.UTC(), e.Completed.UTC()}
-			if seen[id] {
+			first, seen := firstAttempt[id]
+			if !seen {
+				firstAttempt[id] = e.Attempt
+			} else if first != e.Attempt {
 				continue
 			}
-			seen[id] = true
 		}
 		out = append(out, e)
 	}
