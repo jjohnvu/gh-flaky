@@ -50,7 +50,9 @@ Facts the design depends on, checked against live data:
 - "Re-run failed jobs" **copies** the jobs that already passed into the new
   attempt. A copy has a new job ID but the same name, conclusion,
   `started_at` and `completed_at` as the original. Copies are removed before
-  analysis, or passes and durations would be counted twice.
+  analysis, or passes and durations would be counted twice. Only an
+  execution from a *different* attempt of the same run can be a copy, so two
+  jobs that share a name within one attempt are never merged.
 - `run_attempt > 1` does not always mean a re-run happened. A pull request
   from a fork can have an attempt 1 that ended in `action_required` with no
   jobs at all.
@@ -62,12 +64,17 @@ attempt of one run.
 
 **Key.** Executions are grouped by `(workflow, job name, event)`. Matrix
 variants such as `test (ubuntu, 1.22)` have distinct names and are tracked
-separately. The event is part of the key on purpose: a pull request from a
+separately. A matrix job with a static `name:` gives every leg the same
+name; those legs share a key, which is why a pass only cures a failure from
+another attempt (below). The event is part of the key on purpose: a pull request from a
 fork that fails for lack of secrets and then passes on `push` is not flaky.
 Missing a few flakes is better than reporting false ones.
 
 **Group.** All executions of one key on one `head_sha`, across attempts and
-across runs, ordered by run creation time and then attempt number.
+across runs, ordered by when each execution started. Ordering by run
+creation would be wrong across runs: a re-run of an older run can start
+after a newer run has already passed. Executions without a start time fall
+back to their run's creation time.
 
 **Outcomes.**
 
@@ -81,10 +88,12 @@ across runs, ordered by run creation time and then attempt number.
 | not completed | ignored, and the run is not cached as final |
 
 **Flaky failure.** A failed execution followed later in its group by a
-passing one.
+passing one from a different attempt. A failure and a pass within the same
+attempt are two jobs that ran side by side, not a retry, so they are not a
+flake.
 
-**Pass then fail.** A pass followed later by a failure on the same commit is
-also nondeterminism, but it wastes no time waiting for green. It is reported
+**Pass then fail.** A pass followed later by a failure from a different
+attempt on the same commit is also nondeterminism, but it wastes no time waiting for green. It is reported
 as its own count and does not change the flake rate.
 
 ## Metrics per job
@@ -180,5 +189,6 @@ keeps the planned extensions small:
   test name, and reuse the same detection.
 - **Organization scans.** Cache rows are scoped by host and repository, so a
   scan is a loop over ingest.
-- **Failure summaries.** The report keeps the job IDs of flaky failures,
-  which is where fetching and summarizing logs would start.
+- **Failure summaries.** Each flaky failure in the report carries its job
+  ID, which is what `GET /actions/jobs/{job_id}/logs` takes, so fetching and
+  summarizing logs can start from the report as it is.
