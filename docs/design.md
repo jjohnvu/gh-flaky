@@ -45,8 +45,16 @@ Facts the design depends on, checked against live data:
   attempts are visible only through the jobs endpoint with `filter=all`,
   where each job carries its `run_attempt`.
 - When the run list is filtered by `created`, it returns **at most 1,000
-  runs** per query. Ingest splits the window into date ranges that each stay
-  under that cap.
+  runs** per query, while `total_count` still reports the true number. When
+  `total_count` is over the cap, the client splits the window in half and
+  queries each half, recursively, at one-second precision. Each split costs
+  one discarded page. Listing nodejs/node's 1,874 runs from a 48-hour window
+  took 24 requests.
+- `run_started_at` on a run is when its **latest** attempt started, not the
+  first. Timing comes from jobs instead.
+- Workflow names are not unique: nodejs/node has two workflows named "Cross
+  build Perfetto tools". `--workflow` matches the name, the path or the file
+  name, and asks for the file name when a name matches more than one.
 - "Re-run failed jobs" **copies** the jobs that already passed into the new
   attempt. A copy has a new job ID but the same name, conclusion,
   `started_at` and `completed_at` as the original. Copies are removed before
@@ -152,8 +160,13 @@ and 1,500 job requests.
 - Every response's `X-RateLimit-Remaining` and `X-RateLimit-Reset` headers
   are read. Below a reserve of 50 requests, gh-flaky waits for the reset and
   says so on stderr.
-- `429`, or `403` with `Retry-After`, means wait and retry with capped
-  exponential backoff.
+- `429` or `403` with `Retry-After`: wait that many seconds and retry.
+- `403` with `X-RateLimit-Remaining: 0`: wait for the reset and retry.
+- `429`, or a `403` about a secondary rate limit, with no hint: wait one
+  minute, doubling up to 15 minutes, as GitHub's guidance asks.
+- `500`, `502`, `503`, `504`: retry after one second, doubling up to 30.
+- Any other `403` is a permission problem and fails at once. A request is
+  retried at most 5 times.
 - Progress goes to stderr, only when stderr is a terminal.
 
 ## Dependencies
@@ -171,9 +184,12 @@ standard `testing` package.
 
 - `flaky`: table-driven tests over hand-built executions, one case per edge
   case above.
-- `ghapi`: an `httptest` TLS server serving fixtures trimmed from real API
-  responses; covers pagination, the 1,000-run cap and rate-limit handling
-  with a fake clock.
+- `ghapi`: requests go through go-gh's real REST client, so authentication
+  and error handling are as in production, to an `httptest` server. It
+  serves responses recorded from nodejs/node and trimmed to the fields
+  gh-flaky reads (`internal/ghapi/testdata/record.sh` re-records them), and
+  simulated responses for pagination, the 1,000-run cap and rate limits. A
+  fake clock records every wait instead of sleeping.
 - `store`: a real SQLite database in a temporary directory.
 - `ingest`: a second sync with no changes makes no job requests.
 - `render`: golden files for table and JSON output.
