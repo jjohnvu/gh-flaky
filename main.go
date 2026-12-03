@@ -1,26 +1,18 @@
+// Command gh-flaky is a GitHub CLI extension that finds flaky GitHub Actions
+// jobs and the CI time they waste.
 package main
 
 import (
-	"fmt"
+	"context"
+	"os"
+	"os/signal"
 
-	"github.com/cli/go-gh/v2/pkg/api"
+	"github.com/jjohnvu/gh-flaky/internal/cli"
 )
 
 func main() {
-	fmt.Println("hi world, this is the gh-flaky extension!")
-	client, err := api.DefaultRESTClient()
-	if err != nil {
-		fmt.Println(err)
-		return
-	}
-	response := struct{ Login string }{}
-	err = client.Get("user", &response)
-	if err != nil {
-		fmt.Println(err)
-		return
-	}
-	fmt.Printf("running as %s\n", response.Login)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	code := cli.Run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
 }
-
-// For more examples of using go-gh, see:
-// https://github.com/cli/go-gh/blob/trunk/example_gh_test.go
