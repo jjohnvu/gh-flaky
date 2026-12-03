@@ -26,6 +26,8 @@ const maxDays = 400
 
 // Options holds the parsed command line.
 type Options struct {
+	// Repo is the repository given with --repo. It is the zero value when
+	// the flag was not given and the current repository should be used.
 	Repo     repository.Repository
 	Days     int
 	Workflow string
@@ -34,21 +36,35 @@ type Options struct {
 }
 
 // resolveRepoFunc returns the repository to analyze when --repo is not given.
-// It is a variable so tests do not depend on the working directory's git
+// It is injected so tests do not depend on the working directory's git
 // remotes.
 type resolveRepoFunc func() (repository.Repository, error)
 
 // Run executes gh-flaky with the given arguments (excluding the program name)
 // and returns the process exit code.
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	opts, err := parseArgs(args, stderr, repository.Current)
+	return runWith(ctx, args, stdout, stderr, repository.Current)
+}
+
+func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, resolve resolveRepoFunc) int {
+	opts, err := parseArgs(args)
 	if errors.Is(err, flag.ErrHelp) {
+		fmt.Fprint(stdout, usageText)
 		return ExitOK
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "gh flaky: %v\n", err)
+		fmt.Fprintf(stderr, "gh flaky: %v\nRun 'gh flaky --help' for usage.\n", err)
 		return ExitUsage
 	}
+
+	if opts.Repo == (repository.Repository{}) {
+		opts.Repo, err = resolve()
+		if err != nil {
+			fmt.Fprintf(stderr, "gh flaky: could not determine the repository, use --repo: %v\n", err)
+			return ExitError
+		}
+	}
+
 	if err := run(ctx, opts, stdout, stderr); err != nil {
 		fmt.Fprintf(stderr, "gh flaky: %v\n", err)
 		return ExitError
@@ -76,15 +92,17 @@ Flags:
   -h, --help                     show this help
 `
 
-func parseArgs(args []string, stderr io.Writer, resolve resolveRepoFunc) (Options, error) {
+// parseArgs validates the command line. It returns flag.ErrHelp when help
+// was requested and prints nothing itself.
+func parseArgs(args []string) (Options, error) {
 	var (
 		opts Options
 		repo string
 	)
 
 	fs := flag.NewFlagSet("gh flaky", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	fs.Usage = func() { fmt.Fprint(stderr, usageText) }
+	// Errors are returned and reported once by the caller.
+	fs.SetOutput(io.Discard)
 
 	fs.StringVar(&repo, "repo", "", "")
 	fs.StringVar(&repo, "R", "", "")
@@ -102,18 +120,12 @@ func parseArgs(args []string, stderr io.Writer, resolve resolveRepoFunc) (Option
 	if opts.Days < 1 || opts.Days > maxDays {
 		return Options{}, fmt.Errorf("--days must be between 1 and %d, got %d", maxDays, opts.Days)
 	}
-
-	var err error
 	if repo != "" {
-		opts.Repo, err = repository.Parse(repo)
+		r, err := repository.Parse(repo)
 		if err != nil {
 			return Options{}, fmt.Errorf("invalid --repo %q: %w", repo, err)
 		}
-	} else {
-		opts.Repo, err = resolve()
-		if err != nil {
-			return Options{}, fmt.Errorf("could not determine the repository, use --repo: %w", err)
-		}
+		opts.Repo = r
 	}
 	return opts, nil
 }

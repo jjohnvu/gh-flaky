@@ -1,9 +1,9 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"flag"
-	"io"
 	"strings"
 	"testing"
 
@@ -19,25 +19,23 @@ func noRepo() (repository.Repository, error) {
 }
 
 func TestParseArgs(t *testing.T) {
+	// repository.Parse takes the host for OWNER/NAME from GH_HOST or the
+	// user's gh config; pin it so results do not depend on the machine.
+	t.Setenv("GH_HOST", "github.com")
+
 	tests := []struct {
 		name    string
 		args    []string
-		resolve resolveRepoFunc
 		want    Options
 		wantErr string
 	}{
 		{
-			name:    "defaults to current repo and 30 days",
-			resolve: currentRepo,
-			want: Options{
-				Repo: repository.Repository{Host: "github.com", Owner: "me", Name: "here"},
-				Days: 30,
-			},
+			name: "defaults leave the repository to be resolved",
+			want: Options{Days: 30},
 		},
 		{
-			name:    "all flags",
-			args:    []string{"--repo", "octo/widgets", "--days", "7", "--workflow", "ci.yml", "--json", "--refresh"},
-			resolve: noRepo,
+			name: "all flags",
+			args: []string{"--repo", "octo/widgets", "--days", "7", "--workflow", "ci.yml", "--json", "--refresh"},
 			want: Options{
 				Repo:     repository.Repository{Host: "github.com", Owner: "octo", Name: "widgets"},
 				Days:     7,
@@ -47,54 +45,43 @@ func TestParseArgs(t *testing.T) {
 			},
 		},
 		{
-			name:    "short repo flag with host",
-			args:    []string{"-R", "ghe.example.com/octo/widgets"},
-			resolve: noRepo,
+			name: "short repo flag with host",
+			args: []string{"-R", "ghe.example.com/octo/widgets"},
 			want: Options{
 				Repo: repository.Repository{Host: "ghe.example.com", Owner: "octo", Name: "widgets"},
 				Days: 30,
 			},
 		},
 		{
-			name:    "no repo and not in a repository",
-			resolve: noRepo,
-			wantErr: "could not determine the repository",
-		},
-		{
 			name:    "invalid repo",
 			args:    []string{"--repo", "nope"},
-			resolve: currentRepo,
 			wantErr: "invalid --repo",
 		},
 		{
 			name:    "days too small",
 			args:    []string{"--days", "0"},
-			resolve: currentRepo,
 			wantErr: "--days must be between 1 and 400",
 		},
 		{
 			name:    "days too large",
 			args:    []string{"--days", "401"},
-			resolve: currentRepo,
 			wantErr: "--days must be between 1 and 400",
 		},
 		{
 			name:    "positional argument",
 			args:    []string{"extra"},
-			resolve: currentRepo,
 			wantErr: `unexpected argument "extra"`,
 		},
 		{
 			name:    "unknown flag",
 			args:    []string{"--nope"},
-			resolve: currentRepo,
 			wantErr: "flag provided but not defined",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseArgs(tt.args, io.Discard, tt.resolve)
+			got, err := parseArgs(tt.args)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("parseArgs() error = %v, want it to contain %q", err, tt.wantErr)
@@ -112,12 +99,71 @@ func TestParseArgs(t *testing.T) {
 }
 
 func TestParseArgsHelp(t *testing.T) {
-	var out strings.Builder
-	_, err := parseArgs([]string{"--help"}, &out, currentRepo)
-	if !errors.Is(err, flag.ErrHelp) {
-		t.Fatalf("parseArgs(--help) error = %v, want flag.ErrHelp", err)
+	for _, arg := range []string{"-h", "--help"} {
+		if _, err := parseArgs([]string{arg}); !errors.Is(err, flag.ErrHelp) {
+			t.Errorf("parseArgs(%s) error = %v, want flag.ErrHelp", arg, err)
+		}
 	}
-	if !strings.Contains(out.String(), "Usage:") {
-		t.Errorf("help output missing usage text:\n%s", out.String())
+}
+
+func TestRunExitCodesAndOutput(t *testing.T) {
+	tests := []struct {
+		name       string
+		args       []string
+		resolve    resolveRepoFunc
+		wantCode   int
+		wantStdout string
+		wantStderr string
+	}{
+		{
+			name:       "help goes to stdout",
+			args:       []string{"--help"},
+			resolve:    currentRepo,
+			wantCode:   ExitOK,
+			wantStdout: "Usage:",
+		},
+		{
+			name:       "usage error",
+			args:       []string{"--nope"},
+			resolve:    currentRepo,
+			wantCode:   ExitUsage,
+			wantStderr: "gh flaky: flag provided but not defined: -nope\nRun 'gh flaky --help' for usage.\n",
+		},
+		{
+			name:       "repository cannot be determined",
+			resolve:    noRepo,
+			wantCode:   ExitError,
+			wantStderr: "gh flaky: could not determine the repository, use --repo: not a git repository\n",
+		},
+		{
+			name:       "current repository is used without --repo",
+			resolve:    currentRepo,
+			wantCode:   ExitError,
+			wantStderr: "gh flaky: analysis of me/here is not implemented yet\n",
+		},
+		{
+			name:       "--repo skips repository detection",
+			args:       []string{"--repo", "ghe.example.com/octo/widgets"},
+			resolve:    noRepo,
+			wantCode:   ExitError,
+			wantStderr: "gh flaky: analysis of octo/widgets is not implemented yet\n",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var stdout, stderr strings.Builder
+			code := runWith(context.Background(), tt.args, &stdout, &stderr, tt.resolve)
+			if code != tt.wantCode {
+				t.Errorf("exit code = %d, want %d", code, tt.wantCode)
+			}
+			if !strings.Contains(stdout.String(), tt.wantStdout) {
+				t.Errorf("stdout = %q, want it to contain %q", stdout.String(), tt.wantStdout)
+			}
+			// stderr is compared exactly so a message printed twice fails.
+			if stderr.String() != tt.wantStderr {
+				t.Errorf("stderr = %q, want %q", stderr.String(), tt.wantStderr)
+			}
+		})
 	}
 }
