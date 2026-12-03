@@ -1,0 +1,184 @@
+# Design
+
+This document describes how gh-flaky finds flaky jobs, what it stores, and
+why. It is kept in step with the code; when a decision here changes, the
+change lands in the same pull request.
+
+## Goal
+
+Answer two questions for a repository over a time window:
+
+1. Which GitHub Actions jobs fail and then pass on the same commit?
+2. How much CI time do those failures waste?
+
+Detection uses only workflow run and job metadata from the REST API. It does
+not download or parse logs.
+
+## Package layout
+
+```
+main.go              signal handling, exit code
+internal/cli         flags, repository resolution, wiring
+internal/ghapi       REST endpoints, pagination, rate limiting, API types
+internal/store       SQLite cache
+internal/ingest      list runs, compare with cache, fetch changed jobs, save
+internal/flaky       detection: executions in, report out, no I/O
+internal/render      table and JSON output
+testdata/            recorded API fixtures
+```
+
+Dependencies point one way: `cli` uses everything, `ingest` uses `ghapi` and
+`store`, and `flaky` depends on nothing in this module. Keeping detection free
+of I/O means the core logic is tested with plain values and no fakes.
+
+## How the API exposes re-runs
+
+| Endpoint | Used for |
+|---|---|
+| `GET /repos/{o}/{r}/actions/runs?created=...` | all runs in the window, 100 per page |
+| `GET /repos/{o}/{r}/actions/workflows/{id}/runs` | the same, for `--workflow` |
+| `GET /repos/{o}/{r}/actions/runs/{id}/jobs?filter=all` | jobs from every attempt of a run |
+
+Facts the design depends on, checked against live data:
+
+- The run list shows only the **latest attempt** of each run. Earlier
+  attempts are visible only through the jobs endpoint with `filter=all`,
+  where each job carries its `run_attempt`.
+- When the run list is filtered by `created`, it returns **at most 1,000
+  runs** per query. Ingest splits the window into date ranges that each stay
+  under that cap.
+- "Re-run failed jobs" **copies** the jobs that already passed into the new
+  attempt. A copy has a new job ID but the same name, conclusion,
+  `started_at` and `completed_at` as the original. Copies are removed before
+  analysis, or passes and durations would be counted twice.
+- `run_attempt > 1` does not always mean a re-run happened. A pull request
+  from a fork can have an attempt 1 that ended in `action_required` with no
+  jobs at all.
+
+## Definition of flaky
+
+**Execution.** One job run: a job name, in a workflow, on a commit, in one
+attempt of one run.
+
+**Key.** Executions are grouped by `(workflow, job name, event)`. Matrix
+variants such as `test (ubuntu, 1.22)` have distinct names and are tracked
+separately. The event is part of the key on purpose: a pull request from a
+fork that fails for lack of secrets and then passes on `push` is not flaky.
+Missing a few flakes is better than reporting false ones.
+
+**Group.** All executions of one key on one `head_sha`, across attempts and
+across runs, ordered by run creation time and then attempt number.
+
+**Outcomes.**
+
+| Conclusion | Treated as |
+|---|---|
+| `success` | pass |
+| `failure`, `timed_out` | fail |
+| `cancelled` | ignored: manual cancels, concurrency groups, fail-fast siblings |
+| `skipped`, `neutral` | ignored: the job did not run its steps |
+| `action_required`, `startup_failure`, `stale` | ignored: configuration or approval, not job behavior |
+| not completed | ignored, and the run is not cached as final |
+
+**Flaky failure.** A failed execution followed later in its group by a
+passing one.
+
+**Pass then fail.** A pass followed later by a failure on the same commit is
+also nondeterminism, but it wastes no time waiting for green. It is reported
+as its own count and does not change the flake rate.
+
+## Metrics per job
+
+| Metric | Definition |
+|---|---|
+| flake rate | commits with at least one flaky failure / commits where the job passed or failed |
+| flaky reruns | number of flaky failures |
+| wasted time | sum of `completed_at - started_at` over flaky failures |
+| pass then fail | commits where a pass was later followed by a failure |
+
+Wasted time is wall-clock job duration. It is not billable minutes: GitHub
+rounds each job up to the minute, applies multipliers for macOS and Windows
+runners, and does not bill queue time. Billable time needs one extra request
+per run and is left out of v1.
+
+## Cache
+
+Runs and jobs are cached in SQLite at `os.UserCacheDir()/gh-flaky/cache.db`.
+
+```
+runs(host, repo, run_id PK, workflow_id, workflow_name, workflow_path, event,
+     head_sha, head_branch, run_attempt, status, conclusion,
+     created_at, updated_at, html_url)
+jobs(host, repo, job_id PK, run_id, run_attempt, name, conclusion,
+     started_at, completed_at, html_url)
+meta(schema_version)
+```
+
+If the stored schema version differs from the binary's, the cache is dropped
+and rebuilt. It holds nothing that cannot be fetched again.
+
+**Invalidation.** A re-run does not change a run's `created_at`, so fetching
+only runs newer than the last sync would miss re-runs of older runs. Each
+invocation lists every run in the window, which costs one request per 100
+runs, and compares each with the cache:
+
+- not cached: fetch its jobs
+- `run_attempt`, `updated_at` or a non-`completed` status changed: replace its jobs
+- otherwise: complete and unchanged, no request
+
+Each run is saved as soon as its jobs are fetched, so an interrupted sync
+resumes where it stopped. `--refresh` ignores the cache.
+
+Conditional requests with ETags would make the run listing free when nothing
+changed, since a `304` does not count against the rate limit. That is a later
+improvement.
+
+## Rate limits
+
+The REST API allows 5,000 requests per hour for a user token. A first sync of
+a repository with 50 runs a day over 30 days costs about 15 list requests
+and 1,500 job requests.
+
+- Requests are made one at a time, as GitHub recommends for a single token.
+- Every response's `X-RateLimit-Remaining` and `X-RateLimit-Reset` headers
+  are read. Below a reserve of 50 requests, gh-flaky waits for the reset and
+  says so on stderr.
+- `429`, or `403` with `Retry-After`, means wait and retry with capped
+  exponential backoff.
+- Progress goes to stderr, only when stderr is a terminal.
+
+## Dependencies
+
+| Module | Why |
+|---|---|
+| `github.com/cli/go-gh/v2` | authentication, host resolution, repository detection and table output that match `gh` itself |
+| `modernc.org/sqlite` | SQLite without cgo; releases are built with `CGO_ENABLED=0` for every platform. It adds a few MB to the binary. |
+
+Flag parsing uses the standard `flag` package: there is one command, so a
+command framework would add weight without adding structure. Tests use the
+standard `testing` package.
+
+## Testing
+
+- `flaky`: table-driven tests over hand-built executions, one case per edge
+  case above.
+- `ghapi`: an `httptest` TLS server serving fixtures trimmed from real API
+  responses; covers pagination, the 1,000-run cap and rate-limit handling
+  with a fake clock.
+- `store`: a real SQLite database in a temporary directory.
+- `ingest`: a second sync with no changes makes no job requests.
+- `render`: golden files for table and JSON output.
+
+No test touches the network.
+
+## Extending
+
+`flaky` works on executions with an opaque key, not on GitHub jobs. That
+keeps the planned extensions small:
+
+- **Test-level flakiness.** Parse JUnit artifacts into executions keyed by
+  test name, and reuse the same detection.
+- **Organization scans.** Cache rows are scoped by host and repository, so a
+  scan is a loop over ingest.
+- **Failure summaries.** The report keeps the job IDs of flaky failures,
+  which is where fetching and summarizing logs would start.
