@@ -15,9 +15,27 @@ gh extension install jjohnvu/gh-flaky
 ## Usage
 
 ```sh
-gh flaky                      # current repo, last 30 days
+gh flaky                                # current repo, last 30 days
 gh flaky --repo owner/name --days 14
+gh flaky --workflow ci.yml --json
 ```
+
+| Flag | Default | Description |
+|---|---|---|
+| `-R`, `--repo` | current repo | repository to analyze, as `[HOST/]OWNER/NAME` |
+| `--days` | `30` | look back this many days (max 400) |
+| `--workflow` | all | only analyze this workflow, by name or file name |
+| `--json` | off | print the report as JSON |
+| `--refresh` | off | ignore the local cache and fetch everything again |
+
+## How it works
+
+A job is flaky when it fails and then passes on the same commit. GitHub
+exposes this through re-run attempts and through several runs on the same
+`head_sha`, so gh-flaky needs only run and job metadata, not logs.
+
+See [docs/design.md](docs/design.md) for the definition of flaky, the edge
+cases, the cache and rate-limit strategy, and the tradeoffs behind them.
 
 ## License
 
