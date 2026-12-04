@@ -1,0 +1,77 @@
+{
+  "host": "github.com",
+  "repository": "octo/widgets",
+  "since": "2026-11-03T12:00:00Z",
+  "until": "2026-12-03T12:00:00Z",
+  "runs": 3242,
+  "jobs_analyzed": 3,
+  "wasted_seconds": 5450,
+  "flaky_jobs": [
+    {
+      "job": "test (ubuntu-latest, node 22, shard 3 of 4)",
+      "workflow": "Test",
+      "workflow_path": ".github/workflows/test.yml",
+      "event": "pull_request",
+      "commits": 1071,
+      "flaky_commits": 3,
+      "flake_rate": 0.0028011204481792717,
+      "flaky_reruns": 3,
+      "wasted_seconds": 5355,
+      "pass_then_fail": 1,
+      "executions": 1074,
+      "failures": [
+        {
+          "run_id": 11,
+          "job_id": 110,
+          "attempt": 1,
+          "sha": "0123456789abcdef",
+          "completed_at": "2026-12-03T12:11:00Z",
+          "duration_seconds": 2530,
+          "url": "https://github.com/octo/widgets/actions/runs/1/job/2"
+        },
+        {
+          "run_id": 12,
+          "job_id": 120,
+          "attempt": 1,
+          "sha": "0123456789abcdef",
+          "completed_at": "2026-12-03T12:12:00Z",
+          "duration_seconds": 2280,
+          "url": "https://github.com/octo/widgets/actions/runs/1/job/2"
+        },
+        {
+          "run_id": 13,
+          "job_id": 130,
+          "attempt": 2,
+          "sha": "0123456789abcdef",
+          "completed_at": "2026-12-03T12:13:00Z",
+          "duration_seconds": 545,
+          "url": "https://github.com/octo/widgets/actions/runs/1/job/2"
+        }
+      ]
+    },
+    {
+      "job": "lint",
+      "workflow": "Lint",
+      "workflow_path": ".github/workflows/lint.yml",
+      "event": "push",
+      "commits": 40,
+      "flaky_commits": 1,
+      "flake_rate": 0.025,
+      "flaky_reruns": 1,
+      "wasted_seconds": 95,
+      "pass_then_fail": 0,
+      "executions": 41,
+      "failures": [
+        {
+          "run_id": 21,
+          "job_id": 210,
+          "attempt": 1,
+          "sha": "0123456789abcdef",
+          "completed_at": "2026-12-03T12:21:00Z",
+          "duration_seconds": 95,
+          "url": "https://github.com/octo/widgets/actions/runs/1/job/2"
+        }
+      ]
+    }
+  ]
+}
