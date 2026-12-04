@@ -92,6 +92,14 @@ another attempt (below). The event is part of the key on purpose: a pull request
 fork that fails for lack of secrets and then passes on `push` is not flaky.
 Missing a few flakes is better than reporting false ones.
 
+**Dynamic workflows are left out.** GitHub's own automation, such as
+Dependabot updates and Copilot agent tasks, runs as dynamic workflows (event
+`dynamic`, path `dynamic/...`). Each run does a different task under the
+same workflow and job name on the default branch's commit: a failed update
+of one dependency followed by a passing update of another is not a retry. A
+live run against cli/cli reported exactly that as a flaky "Dependabot" job,
+so these runs are cached but not analyzed.
+
 **Group.** All executions of one key on one `head_sha`, across attempts and
 across runs, ordered by when each execution started. Ordering by run
 creation would be wrong across runs: a re-run of an older run can start
@@ -132,6 +140,31 @@ rounds each job up to the minute, applies multipliers for macOS and Windows
 runners, and does not bill queue time. Billable time needs one extra request
 per run and is left out of v1.
 
+## Report
+
+The report covers flaky jobs only, ranked by wasted time, then by flaky
+failures. A job is keyed by its workflow's file path, not its name: names
+are not unique within a repository, and a renamed workflow keeps its path.
+The table shows the workflow's name, or its path when two flaky jobs'
+workflows share a name.
+
+| Output | When | Shape |
+|---|---|---|
+| table | stdout is a terminal | title, one row per job fitted to the terminal width, and a summary line |
+| rows | stdout is piped | tab-separated raw values, no header, as `gh` does: job, workflow path, event, flaky commits, commits, flake rate, flaky reruns, wasted seconds, pass-then-fail commits |
+| JSON | `--json` | the window, run and job counts, and each flaky job with every flaky failure's run ID, job ID, attempt, commit, duration and URL |
+
+JSON field names are an interface: fields may be added, not renamed or
+removed. The job ID in each failure is what GitHub's job logs endpoint
+takes, which is where log summaries would start.
+
+The table is drawn with the standard library. go-gh's `tableprinter` does
+the same job but would add two modules (lipgloss and reflow) for it.
+
+An interrupted run (Ctrl-C) stops at once and says how many runs it saved;
+running the same command again continues from there. A second Ctrl-C ends
+the process immediately.
+
 ## Cache
 
 Runs and jobs are cached in SQLite at `os.UserCacheDir()/gh-flaky/cache.db`
@@ -139,9 +172,6 @@ Runs and jobs are cached in SQLite at `os.UserCacheDir()/gh-flaky/cache.db`
 repositories, so a new directory is created readable only by the user and
 the database file only by the user; SQLite gives its `-wal` and `-shm` files
 the database file's permissions.
-
-The CLI is wired to the cache in the next step *(planned)*; until then
-`--refresh` is parsed but has no effect.
 
 ```
 runs(host, repo, run_id, workflow_id, workflow_name, workflow_path, event,
@@ -181,7 +211,7 @@ jobs(host, job_id, run_id, run_attempt, name, conclusion,
   index out, and a test checks the plan.
 - GitHub keeps runs for at most 400 days, so `Store.Expire` deletes runs
   created before a cutoff in every repository, and the CLI calls it with
-  400 days *(planned)*. Without it, runs that fall out of every window
+  400 days after every sync. Without it, runs that fall out of every window
   would stay for good. SQLite reuses the freed space; the file does not
   shrink.
 
@@ -270,14 +300,16 @@ and 1,500 job requests.
   a permission `403`.
 - A `next` link that points back to a page already fetched is an error, not
   an endless loop.
-- Waits and progress go to stderr, only when stderr is a terminal
-  *(planned: ghapi reports them through callbacks)*.
+- Progress goes to stderr, as one line redrawn in place, only when stderr
+  is a terminal. Waits and warnings go to stderr always, each on its own
+  line: an hour's wait with no output would look like a hang in a CI log
+  too.
 
 ## Dependencies
 
 | Module | Why |
 |---|---|
-| `github.com/cli/go-gh/v2` | authentication, host resolution, repository detection and table output that match `gh` itself |
+| `github.com/cli/go-gh/v2` | authentication, host resolution, repository detection and terminal detection that match `gh` itself |
 | `modernc.org/sqlite` | SQLite without cgo; releases are built with `CGO_ENABLED=0` for every platform. It is SQLite translated to Go, so it is slower than the C library, which does not matter at a few thousand rows per sync, and it adds about 5 MB to a release binary (2.8 MB to 8.0 MB, built with `-trimpath -ldflags="-s -w"` as `gh-extension-precompile` does). |
 
 Flag parsing uses the standard `flag` package: there is one command, so a
@@ -307,7 +339,13 @@ standard `testing` package.
   requests, with a real cache. A second sync with no changes makes no jobs
   requests; a sync that fails partway resumes with the runs it had not
   saved.
-- `render` *(planned)*: golden files for table and JSON output.
+- `render`: golden files for the terminal table, a narrow terminal, the
+  piped rows and JSON (`go test ./internal/render -update` rewrites them).
+- `cli`: end-to-end runs of the command against a fake GitHub API holding
+  a month of a small repository, with a real cache in a temporary
+  directory: golden table and JSON output, a second run that makes no jobs
+  requests, `--refresh`, `--workflow`, `--days`, an interrupted run that
+  resumes, progress on a terminal, access errors and expiry.
 
 No test touches the network. `record.sh`, which re-records the fixtures, is
 run by hand.
