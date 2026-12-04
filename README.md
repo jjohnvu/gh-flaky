@@ -34,6 +34,13 @@ A job is flaky when it fails and then passes on the same commit. GitHub
 exposes this through re-run attempts and through several runs on the same
 `head_sha`, so gh-flaky needs only run and job metadata, not logs.
 
+Runs and jobs are cached in SQLite in your user cache directory
+(`~/Library/Caches/gh-flaky` on macOS, `~/.cache/gh-flaky` on Linux,
+`%LocalAppData%\gh-flaky` on Windows). Every invocation still lists the
+runs in the window, one request per 100 runs, because a re-run does not
+change when a run was created; jobs are fetched only for runs that are new,
+re-run or still in progress. Deleting the directory clears the cache.
+
 See [docs/design.md](docs/design.md) for the definition of flaky, the edge
 cases, the cache and rate-limit strategy, and the tradeoffs behind them.
 

@@ -132,35 +132,60 @@ rounds each job up to the minute, applies multipliers for macOS and Windows
 runners, and does not bill queue time. Billable time needs one extra request
 per run and is left out of v1.
 
-## Cache *(planned)*
+## Cache
 
-Runs and jobs are cached in SQLite at `os.UserCacheDir()/gh-flaky/cache.db`.
+Runs and jobs are cached in SQLite at `os.UserCacheDir()/gh-flaky/cache.db`
+(`internal/store`). The directory is created readable only by the user,
+because the cache holds branch and job names from private repositories.
 
 ```
-runs(host, repo, run_id PK, workflow_id, workflow_name, workflow_path, event,
+runs(host, repo, run_id, workflow_id, workflow_name, workflow_path, event,
      head_sha, head_branch, run_attempt, status, conclusion,
-     created_at, updated_at, html_url)
-jobs(host, repo, job_id PK, run_id, run_attempt, name, conclusion,
-     started_at, completed_at, html_url)
-meta(schema_version)
+     created_at, updated_at, html_url)        primary key (host, run_id)
+jobs(host, job_id, run_id, run_attempt, name, conclusion,
+     started_at, completed_at, html_url)      primary key (host, job_id)
 ```
 
-If the stored schema version differs from the binary's, the cache is dropped
-and rebuilt. It holds nothing that cannot be fetched again.
+- Run and job IDs are unique per host, not across hosts, so the host is
+  part of each key. Jobs are found through their run and carry no
+  repository of their own.
+- Hosts and repository names are stored in lower case, as GitHub compares
+  them, so `--repo Owner/Repo` and `owner/repo` share a cache. A renamed
+  repository is fetched again under its new name, and each run moves to it
+  as it is saved.
+- Times are Unix seconds, GitHub's precision, and NULL when GitHub reports
+  none, such as a job that never started.
+- The schema version is SQLite's `user_version`. If it differs from the
+  binary's, the tables are dropped and rebuilt inside the same transaction
+  that checked it, so two processes opening an old cache rebuild it once.
+  The cache holds nothing that cannot be fetched again.
+- The database uses WAL with a 5-second busy timeout, and write
+  transactions take the write lock when they begin. Two gh-flaky processes
+  can share the file: one reads while the other writes, and a second writer
+  waits instead of failing.
 
-**Invalidation.** A re-run does not change a run's `created_at`, so fetching
-only runs newer than the last sync would miss re-runs of older runs. Each
-invocation lists every run in the window, which costs one request per 100
-runs, and compares each with the cache:
+**Invalidation** (`internal/ingest`). A re-run does not change a run's
+`created_at`, so fetching only runs newer than the last sync would miss
+re-runs of older runs. Each invocation lists every run in the window, which
+costs one request per 100 runs, and compares each with the cache:
 
 - not cached: fetch its jobs
-- `run_attempt`, `updated_at` or a non-`completed` status changed: replace its jobs
+- `run_attempt` or `updated_at` changed, or either the listed or the cached
+  run has not completed: fetch its jobs and replace the cached ones
 - otherwise: complete and unchanged, no request
 
 The run list is delivered a page at a time, so ingest compares and saves
-runs as they arrive and shows how much of the window is covered. Each run
-is saved as soon as its jobs are fetched, so an interrupted sync resumes
-where it stopped. `--refresh` ignores the cache.
+runs as they arrive and reports how much of the window is covered. Each run
+is saved with its jobs in one transaction as soon as they are fetched, so an
+interrupted sync resumes where it stopped and never leaves a run with only
+some of its jobs. `--refresh` fetches the jobs of every run.
+
+**Deleted runs.** A run whose jobs request returns `404` was deleted after
+it was listed; it is removed from the cache and the sync continues. After a
+listing completes, cached runs in its window, and in its workflow when
+`--workflow` is given, that GitHub no longer lists are removed too. A
+listing that fails partway removes nothing, since the missing runs may only
+be on pages not yet read.
 
 Conditional requests with ETags would not help the listing as designed. A
 `304` is free, but the run list query names its window to the second, so the
@@ -213,7 +238,7 @@ and 1,500 job requests.
 | Module | Why |
 |---|---|
 | `github.com/cli/go-gh/v2` | authentication, host resolution, repository detection and table output that match `gh` itself |
-| `modernc.org/sqlite` *(planned)* | SQLite without cgo; releases are built with `CGO_ENABLED=0` for every platform. It adds a few MB to the binary. |
+| `modernc.org/sqlite` | SQLite without cgo; releases are built with `CGO_ENABLED=0` for every platform. It is SQLite translated to Go, so it is slower than the C library, which does not matter at a few thousand rows per sync, and it adds about 8 MB to the binary (4 MB to 12 MB). |
 
 Flag parsing uses the standard `flag` package: there is one command, so a
 command framework would add weight without adding structure. Tests use the
@@ -231,10 +256,14 @@ standard `testing` package.
   fake clock records every wait instead of sleeping. Each test points
   `GH_CONFIG_DIR` at an empty directory, so the developer's gh config
   cannot change the results.
-- `store` *(planned)*: a real SQLite database in a temporary directory.
-- `ingest` *(planned)*: ingest declares its own small interface for the two
-  `ghapi` calls it makes, so its tests use a fake and count calls instead of
-  serving HTTP. A second sync with no changes makes no job requests.
+- `store`: a real SQLite database in a temporary directory, including a
+  file left by another schema version, a file that is not a database, and
+  two stores sharing one file.
+- `ingest`: ingest declares its own small interface for the two `ghapi`
+  calls it makes, so its tests use a fake that pages runs and counts jobs
+  requests, with a real cache. A second sync with no changes makes no jobs
+  requests; a sync that fails partway resumes with the runs it had not
+  saved.
 - `render` *(planned)*: golden files for table and JSON output.
 
 No test touches the network. `record.sh`, which re-records the fixtures, is
