@@ -1,7 +1,6 @@
 package ghapi
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"net/url"
@@ -56,10 +55,6 @@ type Workflow struct {
 	State string `json:"state"`
 }
 
-// maxRunsPerQuery is how many runs the run list returns for one filtered
-// query, however many pages are requested.
-const maxRunsPerQuery = 1000
-
 // RunsQuery selects workflow runs by creation time.
 type RunsQuery struct {
 	// WorkflowID limits the runs to one workflow when non-zero.
@@ -69,80 +64,103 @@ type RunsQuery struct {
 	Since, Until time.Time
 }
 
-// ListRuns returns every run created in the query's window, newest first.
+// RunsPage is one page of ListRuns results.
+type RunsPage struct {
+	Runs []Run
+	// Total is GitHub's count of runs in the whole window, the same on
+	// every page, for showing progress.
+	Total int
+}
+
+// ListRuns lists every run created in the query's window, newest first, and
+// passes them to visit a page at a time, so the caller can save progress
+// and report it as pages arrive. An error from visit stops the listing and
+// is returned. Each run is passed once.
 //
 // GitHub returns at most 1,000 runs for a query filtered by creation time.
 // When a window holds more, it is split in half until each part fits, which
-// costs one extra request per split.
-func (c *Client) ListRuns(ctx context.Context, q RunsQuery) ([]Run, error) {
+// costs one discarded page per split.
+func (c *Client) ListRuns(ctx context.Context, q RunsQuery, visit func(RunsPage) error) error {
 	since, until := q.Since.UTC().Truncate(time.Second), q.Until.UTC().Truncate(time.Second)
 	if until.Before(since) {
-		return nil, fmt.Errorf("invalid window: %s is before %s", until, since)
+		return fmt.Errorf("invalid window: %s is before %s", until, since)
 	}
-	base := c.repoPath("actions/runs")
+	l := &runLister{
+		c:     c,
+		path:  c.repoPath("actions/runs"),
+		visit: visit,
+		seen:  map[int64]bool{},
+		total: -1,
+	}
 	if q.WorkflowID != 0 {
-		base = c.repoPath(fmt.Sprintf("actions/workflows/%d/runs", q.WorkflowID))
+		l.path = c.repoPath(fmt.Sprintf("actions/workflows/%d/runs", q.WorkflowID))
 	}
-
-	runs, err := c.listRunsIn(ctx, base, since, until)
-	if err != nil {
-		return nil, err
-	}
-	// Split windows do not overlap, but a run can still appear twice if it
-	// moves between pages while they are fetched.
-	slices.SortFunc(runs, func(a, b Run) int {
-		return cmp.Or(b.CreatedAt.Compare(a.CreatedAt), cmp.Compare(b.ID, a.ID))
-	})
-	return slices.CompactFunc(runs, func(a, b Run) bool { return a.ID == b.ID }), nil
+	return l.list(ctx, since, until)
 }
 
-func (c *Client) listRunsIn(ctx context.Context, base string, since, until time.Time) ([]Run, error) {
+type runLister struct {
+	c     *Client
+	path  string
+	visit func(RunsPage) error
+	// seen drops a run that shows up twice, as it can when runs move
+	// between pages while they are being fetched.
+	seen  map[int64]bool
+	total int
+}
+
+// list passes the runs created in [since, until] to visit, splitting the
+// window when GitHub would not return all of it.
+func (l *runLister) list(ctx context.Context, since, until time.Time) error {
 	params := url.Values{}
 	params.Set("per_page", "100")
+	params.Set("exclude_pull_requests", "true")
 	params.Set("created", since.Format(time.RFC3339)+".."+until.Format(time.RFC3339))
 
 	type page struct {
 		TotalCount   int   `json:"total_count"`
 		WorkflowRuns []Run `json:"workflow_runs"`
 	}
-	var (
-		runs   []Run
-		split  bool
-		warned bool
-	)
-	err := getPages(ctx, c, base+"?"+params.Encode(), func(p page) bool {
-		if p.TotalCount > maxRunsPerQuery {
-			if until.After(since) {
-				split = true
-				return false
+	first, split := true, false
+	err := getPages(ctx, l.c, l.path+"?"+params.Encode(), func(p page) (bool, error) {
+		if first {
+			first = false
+			if l.total < 0 {
+				l.total = p.TotalCount
 			}
-			// A window of one second cannot be split; keep what GitHub returns.
-			if !warned {
-				warned = true
-				c.notify(fmt.Sprintf("%d runs were created at %s; only the first %d can be listed",
-					p.TotalCount, since.Format(time.RFC3339), maxRunsPerQuery))
+			if p.TotalCount > l.c.runCap {
+				if until.After(since) {
+					split = true
+					return false, nil
+				}
+				// A one-second window cannot be split; keep what GitHub returns.
+				l.c.onWarning(fmt.Sprintf("%d runs were created at %s; only the first %d can be listed",
+					p.TotalCount, since.Format(time.RFC3339), l.c.runCap))
 			}
 		}
-		runs = append(runs, p.WorkflowRuns...)
-		return true
+
+		runs := make([]Run, 0, len(p.WorkflowRuns))
+		for _, r := range p.WorkflowRuns {
+			if !l.seen[r.ID] {
+				l.seen[r.ID] = true
+				runs = append(runs, r)
+			}
+		}
+		if len(runs) == 0 {
+			return true, nil
+		}
+		return true, l.visit(RunsPage{Runs: runs, Total: l.total})
 	})
-	if err != nil {
-		return nil, err
-	}
-	if !split {
-		return runs, nil
+	if err != nil || !split {
+		return err
 	}
 
+	// [since, mid] and [mid+1s, until] cover the window without overlap at
+	// one-second precision. The newer half goes first to keep the order.
 	mid := since.Add(until.Sub(since) / 2).Truncate(time.Second)
-	older, err := c.listRunsIn(ctx, base, since, mid)
-	if err != nil {
-		return nil, err
+	if err := l.list(ctx, mid.Add(time.Second), until); err != nil {
+		return err
 	}
-	newer, err := c.listRunsIn(ctx, base, mid.Add(time.Second), until)
-	if err != nil {
-		return nil, err
-	}
-	return append(newer, older...), nil
+	return l.list(ctx, since, mid)
 }
 
 // ListJobs returns the jobs of every attempt of a run.
@@ -152,9 +170,9 @@ func (c *Client) ListJobs(ctx context.Context, runID int64) ([]Job, error) {
 	}
 	var jobs []Job
 	err := getPages(ctx, c, c.repoPath(fmt.Sprintf("actions/runs/%d/jobs?filter=all&per_page=100", runID)),
-		func(p page) bool {
+		func(p page) (bool, error) {
 			jobs = append(jobs, p.Jobs...)
-			return true
+			return true, nil
 		})
 	if err != nil {
 		return nil, err
@@ -162,45 +180,56 @@ func (c *Client) ListJobs(ctx context.Context, runID int64) ([]Job, error) {
 	return jobs, nil
 }
 
-// FindWorkflow returns the workflow whose name, path or file name is
-// nameOrFile, such as "CI", ".github/workflows/ci.yml" or "ci.yml". It is an
-// error if none or several match.
-func (c *Client) FindWorkflow(ctx context.Context, nameOrFile string) (Workflow, error) {
+// FindWorkflow returns the workflow that arg names, such as
+// ".github/workflows/ci.yml", "ci.yml" or "CI". An exact path wins over a
+// file name, and a file name over a workflow name. It is an error if
+// nothing matches or the best kind of match is ambiguous.
+func (c *Client) FindWorkflow(ctx context.Context, arg string) (Workflow, error) {
 	type page struct {
 		Workflows []Workflow `json:"workflows"`
 	}
 	var all []Workflow
-	err := getPages(ctx, c, c.repoPath("actions/workflows?per_page=100"), func(p page) bool {
+	err := getPages(ctx, c, c.repoPath("actions/workflows?per_page=100"), func(p page) (bool, error) {
 		all = append(all, p.Workflows...)
-		return true
+		return true, nil
 	})
 	if err != nil {
 		return Workflow{}, err
 	}
 
-	var matches []Workflow
-	for _, w := range all {
-		if w.Name == nameOrFile || (w.Path != "" && (w.Path == nameOrFile || path.Base(w.Path) == nameOrFile)) {
-			matches = append(matches, w)
-		}
+	kinds := []struct {
+		match func(Workflow) bool
+		hint  string
+	}{
+		{func(w Workflow) bool { return w.Path != "" && w.Path == arg }, ""},
+		{func(w Workflow) bool { return w.Path != "" && path.Base(w.Path) == arg }, "use the full path instead"},
+		{func(w Workflow) bool { return w.Name == arg }, "use the file name instead"},
 	}
-	switch len(matches) {
-	case 1:
-		return matches[0], nil
-	case 0:
-		names := make([]string, 0, len(all))
+	for _, kind := range kinds {
+		var matches []Workflow
 		for _, w := range all {
-			names = append(names, w.Name)
+			if kind.match(w) {
+				matches = append(matches, w)
+			}
 		}
-		slices.Sort(names)
-		return Workflow{}, fmt.Errorf("no workflow named %q in %s/%s; workflows: %s",
-			nameOrFile, c.repo.Owner, c.repo.Name, strings.Join(slices.Compact(names), ", "))
-	default:
-		paths := make([]string, 0, len(matches))
-		for _, w := range matches {
-			paths = append(paths, w.Path)
+		switch {
+		case len(matches) == 1:
+			return matches[0], nil
+		case len(matches) > 1:
+			paths := make([]string, 0, len(matches))
+			for _, w := range matches {
+				paths = append(paths, w.Path)
+			}
+			return Workflow{}, fmt.Errorf("%q matches %d workflows (%s); %s",
+				arg, len(matches), strings.Join(paths, ", "), kind.hint)
 		}
-		return Workflow{}, fmt.Errorf("%q matches %d workflows (%s); use the file name instead",
-			nameOrFile, len(matches), strings.Join(paths, ", "))
 	}
+
+	names := make([]string, 0, len(all))
+	for _, w := range all {
+		names = append(names, w.Name)
+	}
+	slices.Sort(names)
+	return Workflow{}, fmt.Errorf("no workflow named %q in %s/%s; workflows: %s",
+		arg, c.repo.Owner, c.repo.Name, strings.Join(slices.Compact(names), ", "))
 }

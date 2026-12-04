@@ -6,7 +6,7 @@
 #
 # The window holds a run that was re-run with "Re-run failed jobs", plus
 # cancelled and action_required runs. Re-recording replaces the files, so
-# update the expectations in client_test.go along with them.
+# update the expectations in actions_test.go along with them.
 set -eu
 cd "$(dirname "$0")"
 
