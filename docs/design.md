@@ -24,7 +24,7 @@ internal/store       SQLite cache
 internal/ingest      list runs, compare with cache, fetch changed jobs, save
 internal/flaky       detection: executions in, report out, no I/O
 internal/render      table and JSON output
-testdata/            recorded API fixtures
+internal/*/testdata  recorded API fixtures, next to the tests that use them
 ```
 
 Dependencies point one way: `cli` uses everything, `ingest` uses `ghapi` and
@@ -143,12 +143,16 @@ runs, and compares each with the cache:
 - `run_attempt`, `updated_at` or a non-`completed` status changed: replace its jobs
 - otherwise: complete and unchanged, no request
 
-Each run is saved as soon as its jobs are fetched, so an interrupted sync
-resumes where it stopped. `--refresh` ignores the cache.
+The run list is delivered a page at a time, with GitHub's total for the
+window, so ingest compares and saves runs as they arrive and can show
+progress. Each run is saved as soon as its jobs are fetched, so an
+interrupted sync resumes where it stopped. `--refresh` ignores the cache.
 
 Conditional requests with ETags would make the run listing free when nothing
 changed, since a `304` does not count against the rate limit. That is a later
-improvement.
+improvement, and it needs more than the request interface `ghapi` uses
+today: that interface cannot set an `If-None-Match` header, and go-gh
+reports a `304` as an error.
 
 ## Rate limits
 
@@ -158,15 +162,25 @@ and 1,500 job requests.
 
 - Requests are made one at a time, as GitHub recommends for a single token.
 - Every response's `X-RateLimit-Remaining` and `X-RateLimit-Reset` headers
-  are read. Below a reserve of 50 requests, gh-flaky waits for the reset and
-  says so on stderr.
+  are read. Once 50 or fewer requests remain, gh-flaky waits for the reset
+  and says so on stderr, so other `gh` commands keep working.
+- Waits are measured on GitHub's clock: the reset time is taken relative to
+  the response's `Date` header, so a local clock that is off does not cut a
+  wait short or stretch it.
 - `429` or `403` with `Retry-After`: wait that many seconds and retry.
-- `403` with `X-RateLimit-Remaining: 0`: wait for the reset and retry.
-- `429`, or a `403` about a secondary rate limit, with no hint: wait one
-  minute, doubling up to 15 minutes, as GitHub's guidance asks.
-- `500`, `502`, `503`, `504`: retry after one second, doubling up to 30.
+- `403` with `X-RateLimit-Remaining: 0`: wait for the reset and retry. If
+  the response has no reset time, an earlier one is not trusted; the client
+  backs off as below.
+- `429`, or a `403` about a secondary rate limit (older Enterprise Server
+  releases call it "abuse detection"), with no hint: wait one minute,
+  doubling up to 15 minutes, as GitHub's guidance asks.
+- `500`, `502`, `503`, `504`, a dropped connection or a response cut off
+  mid-body: retry after one second, doubling up to 30. Each request times
+  out after a minute, so a stalled connection is retried too.
 - Any other `403` is a permission problem and fails at once. A request is
   retried at most 5 times.
+- A `next` link that points back to a page already fetched is an error, not
+  an endless loop.
 - Progress goes to stderr, only when stderr is a terminal.
 
 ## Dependencies
@@ -189,7 +203,10 @@ standard `testing` package.
   serves responses recorded from nodejs/node and trimmed to the fields
   gh-flaky reads (`internal/ghapi/testdata/record.sh` re-records them), and
   simulated responses for pagination, the 1,000-run cap and rate limits. A
-  fake clock records every wait instead of sleeping.
+  fake clock records every wait instead of sleeping. Each test points
+  `GH_CONFIG_DIR` at an empty directory, so the developer's gh config
+  cannot change the results. The tests were checked by breaking each rule
+  above on purpose and confirming a test fails.
 - `store`: a real SQLite database in a temporary directory.
 - `ingest`: a second sync with no changes makes no job requests.
 - `render`: golden files for table and JSON output.
