@@ -15,12 +15,17 @@ import (
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite" // registers the "sqlite" driver
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // schemaVersion is kept in the database's user_version. A database with
 // any other version is emptied and rebuilt.
 const schemaVersion = 1
+
+// busyTimeout is how long a statement waits for another connection or
+// process to release the database.
+const busyTimeout = 5 * time.Second
 
 // Times are Unix seconds, the precision GitHub reports, and NULL when
 // GitHub reports none. Hosts and repository names are stored in lower case,
@@ -99,6 +104,9 @@ type Stamp struct {
 	Attempt   int
 	Status    string
 	UpdatedAt time.Time
+	// Pending reports that at least one cached job had not completed when
+	// it was saved.
+	Pending bool
 }
 
 // Window selects runs by creation time.
@@ -110,8 +118,8 @@ type Window struct {
 	WorkflowID int64
 }
 
-// Store is an open cache database. It is safe for use by one goroutine at a
-// time, and other processes may use the same file concurrently.
+// Store is an open cache database. It is safe for concurrent use, and other
+// processes may use the same file at the same time.
 type Store struct {
 	db *sql.DB
 }
@@ -127,35 +135,78 @@ func DefaultPath() (string, error) {
 }
 
 // Open opens the cache at path, creating it and its directory if needed.
-// The directory is created readable only by the user, since the cache holds
-// branch and job names from private repositories.
+// A new directory and a new file are readable only by the user, since the
+// cache holds branch and job names from private repositories.
 func Open(ctx context.Context, path string) (*Store, error) {
-	// The driver reads everything after a '?' as options.
-	if strings.ContainsRune(path, '?') {
-		return nil, fmt.Errorf("cache path %q must not contain '?'", path)
+	// The driver reads everything after a '?' as options, and SQLite reads
+	// a name that starts with "file:" as a URI.
+	if strings.ContainsRune(path, '?') || strings.HasPrefix(path, "file:") {
+		return nil, fmt.Errorf("cache path %q must not contain '?' or start with \"file:\"", path)
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("creating cache directory: %w", err)
 	}
-	// WAL lets another gh-flaky read while this one writes, and the busy
-	// timeout makes a second writer wait instead of failing. Write
-	// transactions take the write lock when they begin, so two writers
-	// cannot both read and then deadlock upgrading. NORMAL sync can lose
-	// the last transactions in a power cut, which a cache can afford.
-	dsn := path + "?_busy_timeout=5000&_journal_mode=WAL&_synchronous=NORMAL&_txlock=immediate"
+	// SQLite creates its -wal and -shm files with the permissions of the
+	// database file, so creating that first covers all three.
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("opening cache %s: %w", path, err)
+	}
+	f.Close()
+
+	// The busy timeout makes a statement wait for another process instead
+	// of failing. Write transactions take the write lock when they begin,
+	// so two writers cannot both read and then deadlock upgrading. NORMAL
+	// sync can lose the last transactions in a power cut, which a cache can
+	// afford.
+	dsn := fmt.Sprintf("%s?_busy_timeout=%d&_synchronous=NORMAL&_txlock=immediate",
+		path, busyTimeout.Milliseconds())
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("opening cache %s: %w", path, err)
 	}
-	// Requests are serial; one connection keeps every statement on the
-	// same SQLite connection and its settings.
-	db.SetMaxOpenConns(1)
 	s := &Store{db: db}
+	if err := s.useWAL(ctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("opening cache %s: %w", path, err)
+	}
 	if err := s.prepare(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("opening cache %s: %w", path, err)
 	}
 	return s, nil
+}
+
+// useWAL switches the file to write-ahead logging, which lets one process
+// read while another writes. The mode is stored in the file, so this is set
+// once rather than on every connection. Changing it needs the file to
+// itself, and SQLite reports BUSY at once instead of waiting when another
+// process has it open, so the switch is retried here.
+func (s *Store) useWAL(ctx context.Context) error {
+	deadline := time.Now().Add(busyTimeout)
+	for {
+		var mode string
+		err := s.db.QueryRowContext(ctx, "PRAGMA journal_mode = WAL").Scan(&mode)
+		if err == nil {
+			if !strings.EqualFold(mode, "wal") {
+				return fmt.Errorf("journal mode is %q, want wal", mode)
+			}
+			return nil
+		}
+		if !isBusy(err) || time.Now().After(deadline) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func isBusy(err error) bool {
+	var se *sqlite.Error
+	return errors.As(err, &se) && se.Code()&0xff == sqlite3.SQLITE_BUSY
 }
 
 // Close closes the database.
@@ -195,6 +246,33 @@ func (s *Store) inTx(ctx context.Context, f func(*sql.Tx) error) error {
 	return tx.Commit()
 }
 
+// Expire deletes the runs of every repository created before before, with
+// their jobs, and returns how many it deleted. GitHub keeps runs for at most
+// 400 days, so runs older than that can never be listed again and would
+// otherwise stay in the cache for good. SQLite reuses the freed space; the
+// file does not shrink.
+func (s *Store) Expire(ctx context.Context, before time.Time) (int, error) {
+	var n int64
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		cutoff := before.Unix()
+		_, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE (host, run_id) IN
+			(SELECT host, run_id FROM runs WHERE created_at < ?)`, cutoff)
+		if err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, "DELETE FROM runs WHERE created_at < ?", cutoff)
+		if err != nil {
+			return err
+		}
+		n, err = res.RowsAffected()
+		return err
+	})
+	if err != nil {
+		return 0, fmt.Errorf("removing expired runs from the cache: %w", err)
+	}
+	return int(n), nil
+}
+
 // Repo returns the part of the cache that holds one repository's runs.
 func (s *Store) Repo(host, owner, name string) *Repo {
 	return &Repo{
@@ -214,6 +292,18 @@ type Repo struct {
 // stampChunk bounds the number of IDs in one query.
 const stampChunk = 500
 
+// stampsQuery selects the stamps of n runs. The unary + on repo keeps
+// SQLite from choosing the (host, repo, created_at) index, which would read
+// every cached run of the repository, over the primary key. Without
+// statistics it makes that choice once the IN list is long.
+func stampsQuery(n int) string {
+	return `SELECT run_id, run_attempt, status, updated_at,
+			EXISTS (SELECT 1 FROM jobs
+				WHERE jobs.host = runs.host AND jobs.run_id = runs.run_id AND jobs.conclusion = '')
+		FROM runs
+		WHERE host = ? AND +repo = ? AND run_id IN (?` + strings.Repeat(", ?", n-1) + `)`
+}
+
 // Stamps returns the stored state of the runs with the given IDs. Runs that
 // are not cached are absent from the map.
 func (r *Repo) Stamps(ctx context.Context, ids []int64) (map[int64]Stamp, error) {
@@ -224,9 +314,7 @@ func (r *Repo) Stamps(ctx context.Context, ids []int64) (map[int64]Stamp, error)
 		for _, id := range chunk {
 			args = append(args, id)
 		}
-		q := `SELECT run_id, run_attempt, status, updated_at FROM runs
-			WHERE host = ? AND repo = ? AND run_id IN (?` + strings.Repeat(", ?", len(chunk)-1) + `)`
-		rows, err := r.s.db.QueryContext(ctx, q, args...)
+		rows, err := r.s.db.QueryContext(ctx, stampsQuery(len(chunk)), args...)
 		if err != nil {
 			return nil, fmt.Errorf("reading cached runs: %w", err)
 		}
@@ -236,7 +324,7 @@ func (r *Repo) Stamps(ctx context.Context, ids []int64) (map[int64]Stamp, error)
 				st      Stamp
 				updated sql.NullInt64
 			)
-			if err := rows.Scan(&id, &st.Attempt, &st.Status, &updated); err != nil {
+			if err := rows.Scan(&id, &st.Attempt, &st.Status, &updated, &st.Pending); err != nil {
 				rows.Close()
 				return nil, fmt.Errorf("reading cached runs: %w", err)
 			}
@@ -306,36 +394,14 @@ func (r *Repo) Save(ctx context.Context, run Run) error {
 	return nil
 }
 
-// Delete removes a run and its jobs.
-func (r *Repo) Delete(ctx context.Context, runID int64) error {
-	err := r.s.inTx(ctx, func(tx *sql.Tx) error {
-		return deleteRuns(ctx, tx, r.host, []int64{runID})
-	})
-	if err != nil {
-		return fmt.Errorf("deleting run %d: %w", runID, err)
-	}
-	return nil
-}
-
-func deleteRuns(ctx context.Context, tx *sql.Tx, host string, ids []int64) error {
-	for _, id := range ids {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM jobs WHERE host = ? AND run_id = ?", host, id); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, "DELETE FROM runs WHERE host = ? AND run_id = ?", host, id); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// windowClause selects the runs of this repository in w. The bounds are
-// truncated to the second, as ghapi lists them.
-func (r *Repo) windowClause(w Window) (string, []any) {
-	clause := "host = ? AND repo = ? AND created_at BETWEEN ? AND ?"
+// windowClause selects the runs of this repository in w, with column names
+// prefixed by prefix. The bounds are truncated to the second, as ghapi
+// lists them.
+func (r *Repo) windowClause(w Window, prefix string) (string, []any) {
+	clause := fmt.Sprintf("%[1]shost = ? AND %[1]srepo = ? AND %[1]screated_at BETWEEN ? AND ?", prefix)
 	args := []any{r.host, r.name, w.Since.Unix(), w.Until.Unix()}
 	if w.WorkflowID != 0 {
-		clause += " AND workflow_id = ?"
+		clause += fmt.Sprintf(" AND %sworkflow_id = ?", prefix)
 		args = append(args, w.WorkflowID)
 	}
 	return clause, args
@@ -347,7 +413,7 @@ func (r *Repo) windowClause(w Window) (string, []any) {
 func (r *Repo) Prune(ctx context.Context, w Window, keep map[int64]bool) (int, error) {
 	var gone []int64
 	err := r.s.inTx(ctx, func(tx *sql.Tx) error {
-		clause, args := r.windowClause(w)
+		clause, args := r.windowClause(w, "")
 		rows, err := tx.QueryContext(ctx, "SELECT run_id FROM runs WHERE "+clause, args...)
 		if err != nil {
 			return err
@@ -365,7 +431,15 @@ func (r *Repo) Prune(ctx context.Context, w Window, keep map[int64]bool) (int, e
 		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 			return err
 		}
-		return deleteRuns(ctx, tx, r.host, gone)
+		for _, id := range gone {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM jobs WHERE host = ? AND run_id = ?", r.host, id); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, "DELETE FROM runs WHERE host = ? AND run_id = ?", r.host, id); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return 0, fmt.Errorf("removing deleted runs from the cache: %w", err)
@@ -373,77 +447,76 @@ func (r *Repo) Prune(ctx context.Context, w Window, keep map[int64]bool) (int, e
 	return len(gone), nil
 }
 
-// Load returns the cached runs in w with their jobs, newest run first and
-// each run's jobs by attempt.
-func (r *Repo) Load(ctx context.Context, w Window) ([]Run, error) {
-	runs, err := r.loadRuns(ctx, w)
-	if err != nil {
-		return nil, fmt.Errorf("reading cached runs: %w", err)
-	}
-	if err := r.loadJobs(ctx, w, runs); err != nil {
-		return nil, fmt.Errorf("reading cached jobs: %w", err)
-	}
-	return runs, nil
-}
-
-func (r *Repo) loadRuns(ctx context.Context, w Window) ([]Run, error) {
-	clause, args := r.windowClause(w)
+// Load passes each cached run in w to visit, with its jobs, newest run
+// first and each run's jobs by attempt. An error from visit stops the load
+// and is returned as is.
+//
+// Runs are read one at a time, so memory does not grow with the window.
+// They come from a single query, which sees one snapshot of the cache: a
+// sync saving at the same time never mixes one version of a run with
+// another's jobs. visit may use the Store.
+func (r *Repo) Load(ctx context.Context, w Window, visit func(Run) error) error {
+	clause, args := r.windowClause(w, "r.")
 	rows, err := r.s.db.QueryContext(ctx, `
-		SELECT run_id, workflow_id, workflow_name, workflow_path, event, head_sha, head_branch,
-			run_attempt, status, conclusion, created_at, updated_at, html_url
-		FROM runs WHERE `+clause+` ORDER BY created_at DESC, run_id DESC`, args...)
+		SELECT r.run_id, r.workflow_id, r.workflow_name, r.workflow_path, r.event,
+			r.head_sha, r.head_branch, r.run_attempt, r.status, r.conclusion,
+			r.created_at, r.updated_at, r.html_url,
+			j.job_id, j.run_attempt, j.name, j.conclusion, j.started_at, j.completed_at, j.html_url
+		FROM runs r LEFT JOIN jobs j ON j.host = r.host AND j.run_id = r.run_id
+		WHERE `+clause+`
+		ORDER BY r.created_at DESC, r.run_id DESC, j.run_attempt, j.job_id`, args...)
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("reading the cache: %w", err)
 	}
 	defer rows.Close()
-	var runs []Run
-	for rows.Next() {
-		var (
-			run              Run
-			created, updated sql.NullInt64
-		)
-		err := rows.Scan(&run.ID, &run.WorkflowID, &run.WorkflowName, &run.WorkflowPath,
-			&run.Event, &run.HeadSHA, &run.HeadBranch, &run.Attempt, &run.Status,
-			&run.Conclusion, &created, &updated, &run.URL)
-		if err != nil {
-			return nil, err
-		}
-		run.CreatedAt, run.UpdatedAt = fromUnix(created), fromUnix(updated)
-		runs = append(runs, run)
-	}
-	return runs, rows.Err()
-}
 
-func (r *Repo) loadJobs(ctx context.Context, w Window, runs []Run) error {
-	index := make(map[int64]int, len(runs))
-	for i, run := range runs {
-		index[run.ID] = i
-	}
-	clause, args := r.windowClause(w)
-	rows, err := r.s.db.QueryContext(ctx, `
-		SELECT job_id, run_id, run_attempt, name, conclusion, started_at, completed_at, html_url
-		FROM jobs WHERE host = ? AND run_id IN (SELECT run_id FROM runs WHERE `+clause+`)
-		ORDER BY run_id, run_attempt, job_id`, append([]any{r.host}, args...)...)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
+	var (
+		run  Run
+		have bool
+	)
 	for rows.Next() {
 		var (
-			j                  Job
-			runID              int64
+			row                Run
+			created, updated   sql.NullInt64
+			jobID, jobAttempt  sql.NullInt64
+			name, concl, url   sql.NullString
 			started, completed sql.NullInt64
 		)
-		err := rows.Scan(&j.ID, &runID, &j.Attempt, &j.Name, &j.Conclusion, &started, &completed, &j.URL)
+		err := rows.Scan(&row.ID, &row.WorkflowID, &row.WorkflowName, &row.WorkflowPath, &row.Event,
+			&row.HeadSHA, &row.HeadBranch, &row.Attempt, &row.Status, &row.Conclusion,
+			&created, &updated, &row.URL,
+			&jobID, &jobAttempt, &name, &concl, &started, &completed, &url)
 		if err != nil {
-			return err
+			return fmt.Errorf("reading the cache: %w", err)
 		}
-		j.StartedAt, j.CompletedAt = fromUnix(started), fromUnix(completed)
-		if i, ok := index[runID]; ok {
-			runs[i].Jobs = append(runs[i].Jobs, j)
+		if !have || row.ID != run.ID {
+			if have {
+				if err := visit(run); err != nil {
+					return err
+				}
+			}
+			run, have = row, true
+			run.CreatedAt, run.UpdatedAt = fromUnix(created), fromUnix(updated)
+		}
+		if jobID.Valid {
+			run.Jobs = append(run.Jobs, Job{
+				ID:          jobID.Int64,
+				Attempt:     int(jobAttempt.Int64),
+				Name:        name.String,
+				Conclusion:  concl.String,
+				StartedAt:   fromUnix(started),
+				CompletedAt: fromUnix(completed),
+				URL:         url.String,
+			})
 		}
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("reading the cache: %w", err)
+	}
+	if have {
+		return visit(run)
+	}
+	return nil
 }
 
 func toUnix(t time.Time) sql.NullInt64 {

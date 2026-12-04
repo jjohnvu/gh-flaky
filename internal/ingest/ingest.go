@@ -20,19 +20,22 @@ type API interface {
 	ListJobs(ctx context.Context, runID int64) ([]ghapi.Job, error)
 }
 
+var _ API = (*ghapi.Client)(nil)
+
 // Options controls a sync.
 type Options struct {
 	// Query is the window, and optionally the workflow, to sync.
 	Query ghapi.RunsQuery
 	// Refresh fetches the jobs of every run, cached or not.
 	Refresh bool
-	// OnProgress, if set, is called after each page of runs and after
-	// each run whose jobs were fetched. covered is the share of the
-	// window listed so far, from 0 to 1.
+	// OnProgress, if set, is called after each run whose jobs were
+	// fetched, after each page of runs, and once more when the sync is
+	// done. covered is the share of the window listed so far, from 0 to 1.
 	OnProgress func(s Stats, covered float64)
 }
 
-// Stats counts what a sync did.
+// Stats counts what a sync did. Listed is the sum of Fetched, Unchanged
+// and Missing.
 type Stats struct {
 	// Listed is the number of runs listed in the window.
 	Listed int
@@ -40,24 +43,34 @@ type Stats struct {
 	Fetched int
 	// Unchanged is the number of runs served from the cache.
 	Unchanged int
-	// Removed is the number of runs removed from the cache because they
-	// were deleted on GitHub.
+	// Missing is the number of listed runs whose jobs GitHub could not
+	// find, because the run was deleted after it was listed.
+	Missing int
+	// Removed is the number of runs removed from the cache because GitHub
+	// no longer lists them.
 	Removed int
 }
 
 const completed = "completed"
 
+// Window returns the part of the cache that a sync of q covers, for loading
+// what it synced.
+func Window(q ghapi.RunsQuery) store.Window {
+	return store.Window{Since: q.Since, Until: q.Until, WorkflowID: q.WorkflowID}
+}
+
 // Sync lists the runs of opts.Query and updates repo to match. A run's jobs
-// are fetched when the run is not cached, when its attempt, update time or
-// status differ from the cached ones, or while it has not completed. After
-// a complete listing, cached runs in the window that GitHub no longer lists
-// are removed.
+// are fetched when the run is not cached, when its attempt or update time
+// differ from the cached ones, while it has not completed, or while one of
+// its cached jobs had not completed. After a complete listing, cached runs
+// in the window that GitHub no longer lists are removed.
 //
 // On error, the runs saved before it stay cached and Stats counts them.
+// Nothing is removed from the cache unless the listing completes.
 func Sync(ctx context.Context, api API, repo *store.Repo, opts Options) (Stats, error) {
 	var (
 		st      Stats
-		listed  = map[int64]bool{}
+		keep    = map[int64]bool{}
 		covered float64
 	)
 	report := func() {
@@ -77,20 +90,22 @@ func Sync(ctx context.Context, api API, repo *store.Repo, opts Options) (Stats, 
 			return err
 		}
 		for _, r := range page.Runs {
-			listed[r.ID] = true
 			st.Listed++
 			stamp, ok := stamps[r.ID]
 			if !opts.Refresh && ok && unchanged(r, stamp) {
+				keep[r.ID] = true
 				st.Unchanged++
 				continue
 			}
 			jobs, err := api.ListJobs(ctx, r.ID)
 			if errors.Is(err, ghapi.ErrNotFound) {
-				// Deleted on GitHub after it was listed.
-				if err := repo.Delete(ctx, r.ID); err != nil {
-					return err
-				}
-				st.Removed++
+				// GitHub answers 404 both for a run deleted after it was
+				// listed and for a repository the token can no longer
+				// see. Neither is grounds to delete here: the run is left
+				// out of keep, so a listing that completes removes it,
+				// and one that fails because access was lost removes
+				// nothing.
+				st.Missing++
 				continue
 			}
 			if err != nil {
@@ -99,6 +114,7 @@ func Sync(ctx context.Context, api API, repo *store.Repo, opts Options) (Stats, 
 			if err := repo.Save(ctx, toStore(r, jobs)); err != nil {
 				return err
 			}
+			keep[r.ID] = true
 			st.Fetched++
 			report()
 		}
@@ -109,20 +125,22 @@ func Sync(ctx context.Context, api API, repo *store.Repo, opts Options) (Stats, 
 		return st, err
 	}
 
-	w := store.Window{Since: opts.Query.Since, Until: opts.Query.Until, WorkflowID: opts.Query.WorkflowID}
-	n, err := repo.Prune(ctx, w, listed)
+	covered = 1
+	n, err := repo.Prune(ctx, Window(opts.Query), keep)
 	st.Removed += n
 	if err != nil {
 		return st, err
 	}
+	report()
 	return st, nil
 }
 
 // unchanged reports whether a listed run is the same completed run that was
-// cached. A re-run raises the attempt and changes the update time; a run
-// that had not completed may have gained jobs since.
+// cached, with every job complete. A re-run raises the attempt and changes
+// the update time; a run, or a job, that had not completed may have changed
+// since.
 func unchanged(r ghapi.Run, s store.Stamp) bool {
-	return r.Status == completed && s.Status == completed &&
+	return r.Status == completed && s.Status == completed && !s.Pending &&
 		r.RunAttempt == s.Attempt &&
 		r.UpdatedAt.Truncate(time.Second).Equal(s.UpdatedAt)
 }

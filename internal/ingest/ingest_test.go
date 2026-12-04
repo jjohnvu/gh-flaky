@@ -2,11 +2,13 @@ package ingest
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -120,13 +122,13 @@ func newRepo(t *testing.T) *store.Repo {
 
 var day = ghapi.RunsQuery{Since: t0, Until: t0.Add(24 * time.Hour)}
 
-func storeWindow(q ghapi.RunsQuery) store.Window {
-	return store.Window{Since: q.Since, Until: q.Until, WorkflowID: q.WorkflowID}
-}
-
 func cached(t *testing.T, repo *store.Repo, q ghapi.RunsQuery) []store.Run {
 	t.Helper()
-	runs, err := repo.Load(context.Background(), storeWindow(q))
+	var runs []store.Run
+	err := repo.Load(context.Background(), Window(q), func(r store.Run) error {
+		runs = append(runs, r)
+		return nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,8 +233,17 @@ func TestChangedRunsAreFetchedAgain(t *testing.T) {
 				t.Errorf("Stats = %+v, want %+v", st, want)
 			}
 			got := cached(t, repo, day)[1]
-			if got.Attempt != api.runs[1].RunAttempt || got.Status != api.runs[1].Status || len(got.Jobs) != 2 {
-				t.Errorf("cached run 2 = %+v, want the new attempt with 2 jobs", got)
+			if got.Attempt != api.runs[1].RunAttempt || got.Status != api.runs[1].Status {
+				t.Errorf("cached run 2 = %+v, want attempt %d, %s", got, api.runs[1].RunAttempt, api.runs[1].Status)
+			}
+			// Each job keeps its own attempt: flaky detection compares
+			// them.
+			var attempts []int
+			for _, j := range got.Jobs {
+				attempts = append(attempts, j.Attempt)
+			}
+			if want := []int{1, 2}; !reflect.DeepEqual(attempts, want) {
+				t.Errorf("cached job attempts %v, want %v", attempts, want)
 			}
 		})
 	}
@@ -284,14 +295,15 @@ func TestRunsDeletedOnGitHubAreRemoved(t *testing.T) {
 	sync(t, api, repo, Options{Query: day})
 
 	// Run 4 is deleted before the listing, run 2 after it was listed and
-	// changed, so its jobs request fails.
+	// changed, so its jobs request finds nothing. The completed listing
+	// removes both.
 	api.runs = api.runs[:3]
 	api.runs[1].RunAttempt = 2
 	api.jobErr[2] = fmt.Errorf("listing jobs of run 2: %w", ghapi.ErrNotFound)
 	api.jobCalls = nil
 
 	st := sync(t, api, repo, Options{Query: day})
-	if want := (Stats{Listed: 3, Unchanged: 2, Removed: 2}); st != want {
+	if want := (Stats{Listed: 3, Unchanged: 2, Missing: 1, Removed: 2}); st != want {
 		t.Errorf("Stats = %+v, want %+v", st, want)
 	}
 	if got, want := cachedIDs(t, repo, day), []int64{3, 1}; !reflect.DeepEqual(got, want) {
@@ -305,7 +317,7 @@ func TestRunMissingOnFirstFetchIsSkipped(t *testing.T) {
 	repo := newRepo(t)
 
 	st := sync(t, api, repo, Options{Query: day})
-	if want := (Stats{Listed: 2, Fetched: 1, Removed: 1}); st != want {
+	if want := (Stats{Listed: 2, Fetched: 1, Missing: 1}); st != want {
 		t.Errorf("Stats = %+v, want %+v", st, want)
 	}
 	if got, want := cachedIDs(t, repo, day), []int64{2}; !reflect.DeepEqual(got, want) {
@@ -405,6 +417,7 @@ func TestProgress(t *testing.T) {
 		{Stats{Listed: 3, Fetched: 2, Unchanged: 1}, p2}, // run 2
 		{Stats{Listed: 4, Fetched: 3, Unchanged: 1}, p2}, // run 1
 		{Stats{Listed: 4, Fetched: 3, Unchanged: 1}, p2}, // end of page 2
+		{Stats{Listed: 4, Fetched: 3, Unchanged: 1}, 1},  // done
 	}
 	if !reflect.DeepEqual(calls, want) {
 		t.Errorf("progress calls:\n got %+v\nwant %+v", calls, want)
@@ -459,5 +472,79 @@ func TestUnchanged(t *testing.T) {
 	}
 }
 
-// *ghapi.Client must satisfy API, or the CLI cannot pass it to Sync.
-var _ API = (*ghapi.Client)(nil)
+func TestLostAccessRemovesNothing(t *testing.T) {
+	api := newFake(4)
+	api.pageSize = 2
+	repo := newRepo(t)
+	sync(t, api, repo, Options{Query: day})
+
+	// The token loses access after the first page: every jobs request
+	// and the next page answer 404. A refresh fetches every run, so each
+	// one on the first page gets a 404.
+	for id := range api.jobs {
+		api.jobErr[id] = ghapi.ErrNotFound
+	}
+	api.runs = api.runs[2:]
+	api.listErr = fmt.Errorf("listing runs: %w", ghapi.ErrNotFound)
+
+	st, err := Sync(context.Background(), api, repo, Options{Query: day, Refresh: true})
+	if !errors.Is(err, ghapi.ErrNotFound) {
+		t.Fatalf("Sync error = %v, want ErrNotFound", err)
+	}
+	if want := (Stats{Listed: 2, Missing: 2}); st != want {
+		t.Errorf("Stats = %+v, want %+v", st, want)
+	}
+	if got := cachedIDs(t, repo, day); len(got) != 4 {
+		t.Errorf("cached runs %v, want all 4 kept", got)
+	}
+}
+
+func TestPendingJobsAreFetchedAgain(t *testing.T) {
+	// The run list says the run completed, but one of its jobs is still
+	// reported as queued. The run is fetched again until the job settles.
+	api := newFake(2)
+	stuck := job(201, 2, 1, "")
+	stuck.Status = "queued"
+	api.jobs[2] = append(api.jobs[2], stuck)
+	repo := newRepo(t)
+	sync(t, api, repo, Options{Query: day})
+
+	for i, want := range [][]int64{{2}, {2}, nil} {
+		if i == 1 {
+			api.jobs[2][1].Status, api.jobs[2][1].Conclusion = "completed", "cancelled"
+		}
+		api.jobCalls = nil
+		sync(t, api, repo, Options{Query: day})
+		if !reflect.DeepEqual(api.jobCalls, want) {
+			t.Errorf("sync %d requested jobs for %v, want %v", i+2, api.jobCalls, want)
+		}
+	}
+}
+
+func TestPruneErrorStopsTheSync(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.db")
+	s, err := store.Open(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	repo := s.Repo("github.com", "o", "r")
+	api := newFake(2)
+	sync(t, api, repo, Options{Query: day})
+
+	// Make deleting a run fail, then let the listing drop run 1.
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, err = db.Exec(`CREATE TRIGGER keep_runs BEFORE DELETE ON runs
+		BEGIN SELECT RAISE(ABORT, 'deleting refused'); END`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api.runs = api.runs[1:]
+	if _, err := Sync(context.Background(), api, repo, Options{Query: day}); err == nil || !strings.Contains(err.Error(), "deleting refused") {
+		t.Errorf("Sync error = %v, want the cache's error", err)
+	}
+}
