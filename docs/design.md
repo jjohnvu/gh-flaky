@@ -1,8 +1,9 @@
 # Design
 
 This document describes how gh-flaky finds flaky jobs, what it stores, and
-why. It is kept in step with the code; when a decision here changes, the
-change lands in the same pull request.
+why. It is the agreed design: parts not built yet are marked *(planned)*, and
+when a decision changes, the change lands in the same pull request as the
+code.
 
 ## Goal
 
@@ -45,11 +46,24 @@ Facts the design depends on, checked against live data:
   attempts are visible only through the jobs endpoint with `filter=all`,
   where each job carries its `run_attempt`.
 - When the run list is filtered by `created`, it returns **at most 1,000
-  runs** per query, while `total_count` still reports the true number. When
-  `total_count` is over the cap, the client splits the window in half and
-  queries each half, recursively, at one-second precision. Each split costs
-  one discarded page. Listing nodejs/node's 1,874 runs from a 48-hour window
-  took 24 requests.
+  runs** per query, and its `total_count` **stops at 2,500**: a 30-day
+  window of nodejs/node reports exactly 2,500. The client therefore lists by
+  time. It pages through a query, then queries again for the runs created at
+  or before the oldest one it has seen, until a query returns everything
+  left. Re-reading that boundary second costs at most one extra page per
+  query. Runs created during the listing push older runs down a page, and
+  the next query picks those up. If more than 1,000 runs share one second,
+  the newest 1,000 are kept and a warning names the second.
+- The page after the 1,000th run is linked but comes back empty with a
+  `total_count` of 0, so the count used is the largest any page reported.
+  On 2026-12-03 a temporary live test, not committed, listed the 3,242 runs
+  nodejs/node created from 2026-11-30T12:00Z to 2026-12-03T12:00Z in 36
+  requests: 33 pages of runs and one empty page per capped query.
+- Progress through a listing is the share of the window covered so far,
+  since runs arrive newest first; the capped count cannot measure it.
+- Deleting a run while the client pages past it shifts later pages and can
+  skip one run. GitHub's retention deletes the oldest runs, which are on the
+  last pages, so this takes a manual deletion during a sync.
 - `run_started_at` on a run is when its **latest** attempt started, not the
   first. Timing comes from jobs instead.
 - Workflow names are not unique: nodejs/node has two workflows named "Cross
@@ -118,7 +132,7 @@ rounds each job up to the minute, applies multipliers for macOS and Windows
 runners, and does not bill queue time. Billable time needs one extra request
 per run and is left out of v1.
 
-## Cache
+## Cache *(planned)*
 
 Runs and jobs are cached in SQLite at `os.UserCacheDir()/gh-flaky/cache.db`.
 
@@ -143,16 +157,17 @@ runs, and compares each with the cache:
 - `run_attempt`, `updated_at` or a non-`completed` status changed: replace its jobs
 - otherwise: complete and unchanged, no request
 
-The run list is delivered a page at a time, with GitHub's total for the
-window, so ingest compares and saves runs as they arrive and can show
-progress. Each run is saved as soon as its jobs are fetched, so an
-interrupted sync resumes where it stopped. `--refresh` ignores the cache.
+The run list is delivered a page at a time, so ingest compares and saves
+runs as they arrive and shows how much of the window is covered. Each run
+is saved as soon as its jobs are fetched, so an interrupted sync resumes
+where it stopped. `--refresh` ignores the cache.
 
-Conditional requests with ETags would make the run listing free when nothing
-changed, since a `304` does not count against the rate limit. That is a later
-improvement, and it needs more than the request interface `ghapi` uses
-today: that interface cannot set an `If-None-Match` header, and go-gh
-reports a `304` as an error.
+Conditional requests with ETags would not help the listing as designed. A
+`304` is free, but the run list query names its window to the second, so the
+URL changes on every invocation and a stored ETag never matches. They would
+need stable URLs, such as a window rounded to the day and filtered locally,
+and a wider request interface than `ghapi` has: it cannot send
+`If-None-Match`, and go-gh reports a `304` as an error. They are left out.
 
 ## Rate limits
 
@@ -162,33 +177,43 @@ and 1,500 job requests.
 
 - Requests are made one at a time, as GitHub recommends for a single token.
 - Every response's `X-RateLimit-Remaining` and `X-RateLimit-Reset` headers
-  are read. Once 50 or fewer requests remain, gh-flaky waits for the reset
-  and says so on stderr, so other `gh` commands keep working.
+  are read. Once 50 or fewer requests remain, gh-flaky waits for the reset,
+  so other `gh` commands keep working.
 - Waits are measured on GitHub's clock: the reset time is taken relative to
   the response's `Date` header, so a local clock that is off does not cut a
   wait short or stretch it.
-- `429` or `403` with `Retry-After`: wait that many seconds and retry.
-- `403` with `X-RateLimit-Remaining: 0`: wait for the reset and retry. If
-  the response has no reset time, an earlier one is not trusted; the client
-  backs off as below.
+- No wait is longer than an hour, GitHub's rate-limit window, plus a second
+  of margin. A reset time, `Date` header or `Retry-After` that would mean
+  more is capped.
+- `429` or `403` with `Retry-After`: wait that many seconds, at least one,
+  and retry.
+- `403` or `429` with `X-RateLimit-Remaining: 0`: wait for the reset and
+  retry. If the response has no reset time, an earlier one is not trusted;
+  the client backs off as below.
 - `429`, or a `403` about a secondary rate limit (older Enterprise Server
   releases call it "abuse detection"), with no hint: wait one minute,
   doubling up to 15 minutes, as GitHub's guidance asks.
 - `500`, `502`, `503`, `504`, a dropped connection or a response cut off
   mid-body: retry after one second, doubling up to 30. Each request times
   out after a minute, so a stalled connection is retried too.
-- Any other `403` is a permission problem and fails at once. A request is
-  retried at most 5 times.
+- Errors that retrying cannot fix fail at once: a malformed URL, a
+  certificate error, a redirect loop, and a complete response of the wrong
+  shape. So does any other `403`, which is a permission problem. A request
+  is retried at most 5 times.
+- Errors callers act on are tagged: `errors.Is(err, ghapi.ErrNotFound)` for
+  a `404`, such as a run deleted during a sync, and `ghapi.ErrForbidden` for
+  a permission `403`.
 - A `next` link that points back to a page already fetched is an error, not
   an endless loop.
-- Progress goes to stderr, only when stderr is a terminal.
+- Waits and progress go to stderr, only when stderr is a terminal
+  *(planned: ghapi reports them through callbacks)*.
 
 ## Dependencies
 
 | Module | Why |
 |---|---|
 | `github.com/cli/go-gh/v2` | authentication, host resolution, repository detection and table output that match `gh` itself |
-| `modernc.org/sqlite` | SQLite without cgo; releases are built with `CGO_ENABLED=0` for every platform. It adds a few MB to the binary. |
+| `modernc.org/sqlite` *(planned)* | SQLite without cgo; releases are built with `CGO_ENABLED=0` for every platform. It adds a few MB to the binary. |
 
 Flag parsing uses the standard `flag` package: there is one command, so a
 command framework would add weight without adding structure. Tests use the
@@ -205,13 +230,15 @@ standard `testing` package.
   simulated responses for pagination, the 1,000-run cap and rate limits. A
   fake clock records every wait instead of sleeping. Each test points
   `GH_CONFIG_DIR` at an empty directory, so the developer's gh config
-  cannot change the results. The tests were checked by breaking each rule
-  above on purpose and confirming a test fails.
-- `store`: a real SQLite database in a temporary directory.
-- `ingest`: a second sync with no changes makes no job requests.
-- `render`: golden files for table and JSON output.
+  cannot change the results.
+- `store` *(planned)*: a real SQLite database in a temporary directory.
+- `ingest` *(planned)*: ingest declares its own small interface for the two
+  `ghapi` calls it makes, so its tests use a fake and count calls instead of
+  serving HTTP. A second sync with no changes makes no job requests.
+- `render` *(planned)*: golden files for table and JSON output.
 
-No test touches the network.
+No test touches the network. `record.sh`, which re-records the fixtures, is
+run by hand.
 
 ## Extending
 
@@ -220,8 +247,10 @@ keeps the planned extensions small:
 
 - **Test-level flakiness.** Parse JUnit artifacts into executions keyed by
   test name, and reuse the same detection.
-- **Organization scans.** Cache rows are scoped by host and repository, so a
-  scan is a loop over ingest.
+- **Organization scans.** Cache rows are scoped by host and repository. The
+  API client holds one repository and its own view of the rate limit,
+  though, so a scan first needs a client per host that shares the quota
+  across repositories.
 - **Failure summaries.** Each flaky failure in the report carries its job
   ID, which is what `GET /actions/jobs/{job_id}/logs` takes, so fetching and
   summarizing logs can start from the report as it is.
