@@ -135,8 +135,13 @@ per run and is left out of v1.
 ## Cache
 
 Runs and jobs are cached in SQLite at `os.UserCacheDir()/gh-flaky/cache.db`
-(`internal/store`). The directory is created readable only by the user,
-because the cache holds branch and job names from private repositories.
+(`internal/store`). The cache holds branch and job names from private
+repositories, so a new directory is created readable only by the user and
+the database file only by the user; SQLite gives its `-wal` and `-shm` files
+the database file's permissions.
+
+The CLI is wired to the cache in the next step *(planned)*; until then
+`--refresh` is parsed but has no effect.
 
 ```
 runs(host, repo, run_id, workflow_id, workflow_name, workflow_path, event,
@@ -156,13 +161,29 @@ jobs(host, job_id, run_id, run_attempt, name, conclusion,
 - Times are Unix seconds, GitHub's precision, and NULL when GitHub reports
   none, such as a job that never started.
 - The schema version is SQLite's `user_version`. If it differs from the
-  binary's, the tables are dropped and rebuilt inside the same transaction
-  that checked it, so two processes opening an old cache rebuild it once.
-  The cache holds nothing that cannot be fetched again.
-- The database uses WAL with a 5-second busy timeout, and write
-  transactions take the write lock when they begin. Two gh-flaky processes
-  can share the file: one reads while the other writes, and a second writer
-  waits instead of failing.
+  binary's, the `runs` and `jobs` tables are dropped and rebuilt inside the
+  same transaction that checked it, so two processes opening an old cache
+  rebuild it once. The cache holds nothing that cannot be fetched again.
+- Several gh-flaky processes can share the file. It uses write-ahead
+  logging, so one reads while another writes, and statements wait up to 5
+  seconds for each other instead of failing. Write transactions take the
+  write lock when they begin, so two writers cannot deadlock. Switching a
+  new file to write-ahead logging needs the file to itself, and SQLite
+  reports that conflict at once instead of waiting, so the switch is made
+  once per file and retried for up to 5 seconds.
+- Reading a window streams runs one at a time, each with its jobs, from a
+  single query. Memory does not grow with the window, and the query sees
+  one snapshot: a sync saving at the same time never mixes one version of
+  a run with another's jobs.
+- Looking up a page of runs uses the primary key. Without statistics,
+  SQLite would pick the `(host, repo, created_at)` index for a long `IN`
+  list and read every cached run of the repository; the query rules that
+  index out, and a test checks the plan.
+- GitHub keeps runs for at most 400 days, so `Store.Expire` deletes runs
+  created before a cutoff in every repository, and the CLI calls it with
+  400 days *(planned)*. Without it, runs that fall out of every window
+  would stay for good. SQLite reuses the freed space; the file does not
+  shrink.
 
 **Invalidation** (`internal/ingest`). A re-run does not change a run's
 `created_at`, so fetching only runs newer than the last sync would miss
@@ -172,6 +193,8 @@ costs one request per 100 runs, and compares each with the cache:
 - not cached: fetch its jobs
 - `run_attempt` or `updated_at` changed, or either the listed or the cached
   run has not completed: fetch its jobs and replace the cached ones
+- a cached job had not completed, even though the run had: fetch again,
+  since its outcome is not known yet
 - otherwise: complete and unchanged, no request
 
 The run list is delivered a page at a time, so ingest compares and saves
@@ -180,12 +203,29 @@ is saved with its jobs in one transaction as soon as they are fetched, so an
 interrupted sync resumes where it stopped and never leaves a run with only
 some of its jobs. `--refresh` fetches the jobs of every run.
 
-**Deleted runs.** A run whose jobs request returns `404` was deleted after
-it was listed; it is removed from the cache and the sync continues. After a
-listing completes, cached runs in its window, and in its workflow when
-`--workflow` is given, that GitHub no longer lists are removed too. A
-listing that fails partway removes nothing, since the missing runs may only
-be on pages not yet read.
+**Deleted runs.** After a listing completes, cached runs in its window, and
+in its workflow when `--workflow` is given, that GitHub no longer lists are
+removed. A listing that fails partway removes nothing, since the missing
+runs may be on pages not yet read.
+
+A jobs request that returns `404` removes nothing by itself. GitHub answers
+`404` both for a run deleted after it was listed and for a repository the
+token can no longer see. The run is counted as missing and left out of the
+listing, so a listing that completes removes it, and one that fails because
+access was lost leaves the cache as it was.
+
+Two cases remove runs that still exist. Both are rare, and the next sync
+fetches the runs again:
+
+- When more than 1,000 runs share one second, the listing keeps the newest
+  1,000 and warns. Cached runs from that second that it could not list are
+  removed.
+- If GitHub briefly returns an empty run list for a window that has runs,
+  the listing looks complete and every cached run in the window is
+  removed.
+
+Fixing them needs ghapi to report a listing it knows is incomplete, which is
+left for later.
 
 Conditional requests with ETags would not help the listing as designed. A
 `304` is free, but the run list query names its window to the second, so the
@@ -238,7 +278,7 @@ and 1,500 job requests.
 | Module | Why |
 |---|---|
 | `github.com/cli/go-gh/v2` | authentication, host resolution, repository detection and table output that match `gh` itself |
-| `modernc.org/sqlite` | SQLite without cgo; releases are built with `CGO_ENABLED=0` for every platform. It is SQLite translated to Go, so it is slower than the C library, which does not matter at a few thousand rows per sync, and it adds about 8 MB to the binary (4 MB to 12 MB). |
+| `modernc.org/sqlite` | SQLite without cgo; releases are built with `CGO_ENABLED=0` for every platform. It is SQLite translated to Go, so it is slower than the C library, which does not matter at a few thousand rows per sync, and it adds about 5 MB to a release binary (2.8 MB to 8.0 MB, built with `-trimpath -ldflags="-s -w"` as `gh-extension-precompile` does). |
 
 Flag parsing uses the standard `flag` package: there is one command, so a
 command framework would add weight without adding structure. Tests use the
@@ -257,8 +297,11 @@ standard `testing` package.
   `GH_CONFIG_DIR` at an empty directory, so the developer's gh config
   cannot change the results.
 - `store`: a real SQLite database in a temporary directory, including a
-  file left by another schema version, a file that is not a database, and
-  two stores sharing one file.
+  file left by another schema version and a file that is not a database.
+  Two stores on one file save and load at the same time, and every load
+  must see one version of a run whole; eight goroutines create a new file
+  at once. A trigger makes a save fail on its last job, to check it rolls
+  back. Another test checks the query plan of the run lookup.
 - `ingest`: ingest declares its own small interface for the two `ghapi`
   calls it makes, so its tests use a fake that pages runs and counts jobs
   requests, with a real cache. A second sync with no changes makes no jobs
