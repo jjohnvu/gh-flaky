@@ -21,7 +21,8 @@ const (
 )
 
 // maxDays bounds --days. GitHub keeps workflow run history for at most 400
-// days, so a longer window can never return more data.
+// days, so a longer window can never return more data, and cached runs
+// older than that are expired.
 const maxDays = 400
 
 // Options holds the parsed command line.
@@ -35,18 +36,13 @@ type Options struct {
 	Refresh  bool
 }
 
-// resolveRepoFunc returns the repository to analyze when --repo is not given.
-// It is injected so tests do not depend on the working directory's git
-// remotes.
-type resolveRepoFunc func() (repository.Repository, error)
-
 // Run executes gh-flaky with the given arguments (excluding the program name)
 // and returns the process exit code.
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	return runWith(ctx, args, stdout, stderr, repository.Current)
+	return runWith(ctx, args, stdout, stderr, systemDeps(stdout, stderr))
 }
 
-func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, resolve resolveRepoFunc) int {
+func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, d deps) int {
 	opts, err := parseArgs(args)
 	if errors.Is(err, flag.ErrHelp) {
 		fmt.Fprint(stdout, usageText)
@@ -58,22 +54,18 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, resol
 	}
 
 	if opts.Repo == (repository.Repository{}) {
-		opts.Repo, err = resolve()
+		opts.Repo, err = d.resolveRepo()
 		if err != nil {
 			fmt.Fprintf(stderr, "gh flaky: could not determine the repository, use --repo: %v\n", err)
 			return ExitError
 		}
 	}
 
-	if err := run(ctx, opts, stdout, stderr); err != nil {
+	if err := run(ctx, opts, stdout, stderr, d); err != nil {
 		fmt.Fprintf(stderr, "gh flaky: %v\n", err)
 		return ExitError
 	}
 	return ExitOK
-}
-
-func run(_ context.Context, opts Options, _, _ io.Writer) error {
-	return fmt.Errorf("analysis of %s/%s is not implemented yet", opts.Repo.Owner, opts.Repo.Name)
 }
 
 const usageText = `Find flaky GitHub Actions jobs and the CI time they waste.

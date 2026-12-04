@@ -110,7 +110,7 @@ func TestRunExitCodesAndOutput(t *testing.T) {
 	tests := []struct {
 		name       string
 		args       []string
-		resolve    resolveRepoFunc
+		resolve    func() (repository.Repository, error)
 		wantCode   int
 		wantStdout string
 		wantStderr string
@@ -138,22 +138,25 @@ func TestRunExitCodesAndOutput(t *testing.T) {
 		{
 			name:       "current repository is used without --repo",
 			resolve:    currentRepo,
-			wantCode:   ExitError,
-			wantStderr: "gh flaky: analysis of me/here is not implemented yet\n",
+			wantCode:   ExitOK,
+			wantStdout: "No flaky jobs in me/here, ",
 		},
 		{
 			name:       "--repo skips repository detection",
 			args:       []string{"--repo", "ghe.example.com/octo/widgets"},
 			resolve:    noRepo,
-			wantCode:   ExitError,
-			wantStderr: "gh flaky: analysis of octo/widgets is not implemented yet\n",
+			wantCode:   ExitOK,
+			wantStdout: "No flaky jobs in octo/widgets, ",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var stdout, stderr strings.Builder
-			code := runWith(context.Background(), tt.args, &stdout, &stderr, tt.resolve)
+			d := testDeps(t, &fakeAPI{})
+			d.resolveRepo = tt.resolve
+			d.stdoutTTY = true
+			code := runWith(context.Background(), tt.args, &stdout, &stderr, d)
 			if code != tt.wantCode {
 				t.Errorf("exit code = %d, want %d", code, tt.wantCode)
 			}
