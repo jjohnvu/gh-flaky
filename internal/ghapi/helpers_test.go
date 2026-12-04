@@ -65,8 +65,15 @@ func (r redirect) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 // newTestClient serves handler from a local server and returns a Client that
-// reaches it through go-gh's REST client, as in production.
-func newTestClient(t *testing.T, handler http.Handler, opts Options) *Client {
+// reaches it through go-gh's REST client, as in production. Its clock is a
+// fakeClock at t0 unless clk is given.
+func newTestClient(t *testing.T, handler http.Handler, opts Options, clk ...*fakeClock) *Client {
+	t.Helper()
+	return newTestClientTimeout(t, handler, opts, 0, clk...)
+}
+
+// newTestClientTimeout is newTestClient with a per-request timeout.
+func newTestClientTimeout(t *testing.T, handler http.Handler, opts Options, timeout time.Duration, clk ...*fakeClock) *Client {
 	t.Helper()
 	// go-gh reads api_host from the gh config; keep the developer's config
 	// out of the tests.
@@ -83,28 +90,31 @@ func newTestClient(t *testing.T, handler http.Handler, opts Options) *Client {
 		AuthToken:    testToken,
 		Transport:    redirect{target},
 		LogIgnoreEnv: true,
+		Timeout:      timeout,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if opts.Clock == nil {
-		opts.Clock = &fakeClock{now: t0}
+	c := newClient(rest, nodeRepo, opts)
+	c.clock = &fakeClock{now: t0}
+	if len(clk) > 0 {
+		c.clock = clk[0]
 	}
-	return New(rest, nodeRepo, opts)
+	return c
 }
 
-// collectRuns lists runs and returns them with the Total of every page.
-func collectRuns(ctx context.Context, c *Client, q RunsQuery) ([]Run, []int, error) {
+// collectRuns lists runs and returns them with every page.
+func collectRuns(ctx context.Context, c *Client, q RunsQuery) ([]Run, []RunsPage, error) {
 	var (
-		runs   []Run
-		totals []int
+		runs  []Run
+		pages []RunsPage
 	)
 	err := c.ListRuns(ctx, q, func(p RunsPage) error {
 		runs = append(runs, p.Runs...)
-		totals = append(totals, p.Total)
+		pages = append(pages, p)
 		return nil
 	})
-	return runs, totals, err
+	return runs, pages, err
 }
 
 // serveFile responds with a recorded fixture from testdata.
@@ -127,4 +137,16 @@ func writeJSON(w http.ResponseWriter, status int, body string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = w.Write([]byte(body))
+}
+
+// checkRequest reports a request whose path or query differs from the
+// expected ones, and answers it with 418 so the client fails at once.
+func checkRequest(t *testing.T, w http.ResponseWriter, r *http.Request, path, query string) bool {
+	t.Helper()
+	if r.URL.Path != path || r.URL.RawQuery != query {
+		t.Errorf("request to %s?%s, want %s?%s", r.URL.Path, r.URL.RawQuery, path, query)
+		w.WriteHeader(http.StatusTeapot)
+		return false
+	}
+	return true
 }

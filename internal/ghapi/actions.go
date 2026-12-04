@@ -2,6 +2,7 @@ package ghapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"path"
@@ -60,57 +61,112 @@ type RunsQuery struct {
 	// WorkflowID limits the runs to one workflow when non-zero.
 	WorkflowID int64
 	// Since and Until bound the creation time, both inclusive, at
-	// one-second precision.
+	// one-second precision. Both are required.
 	Since, Until time.Time
 }
 
 // RunsPage is one page of ListRuns results.
 type RunsPage struct {
+	// Runs holds runs not passed in an earlier page, newest first.
 	Runs []Run
-	// Total is GitHub's count of runs in the whole window, the same on
-	// every page, for showing progress.
-	Total int
+	// Since and Until are the window being listed, at one-second
+	// precision.
+	Since, Until time.Time
+	// Reached is the creation time of the oldest run listed so far.
+	Reached time.Time
+}
+
+// Progress returns the share of the window listed so far, from 0 to 1.
+// Runs arrive newest first, so it is the share of time between Reached and
+// Until. GitHub's own run count cannot be used: it stops at 2,500.
+func (p RunsPage) Progress() float64 {
+	span := p.Until.Sub(p.Since)
+	if span <= 0 {
+		return 1
+	}
+	return min(max(float64(p.Until.Sub(p.Reached))/float64(span), 0), 1)
 }
 
 // ListRuns lists every run created in the query's window, newest first, and
-// passes them to visit a page at a time, so the caller can save progress
-// and report it as pages arrive. An error from visit stops the listing and
-// is returned. Each run is passed once.
+// passes them to visit a page at a time, so the caller can save and report
+// progress as pages arrive. An error from visit stops the listing and is
+// returned as is. Each run is passed once.
 //
 // GitHub returns at most 1,000 runs for a query filtered by creation time.
-// When a window holds more, it is split in half until each part fits, which
-// costs one discarded page per split.
+// ListRuns pages through a query until it stops, then asks again for the
+// runs created at or before the oldest one it has seen, until a query
+// returns everything left. Runs created while it lists, which push older
+// runs further down, are therefore not lost.
 func (c *Client) ListRuns(ctx context.Context, q RunsQuery, visit func(RunsPage) error) error {
+	if q.Since.IsZero() || q.Until.IsZero() {
+		return errors.New("listing runs needs both a start and an end time")
+	}
 	since, until := q.Since.UTC().Truncate(time.Second), q.Until.UTC().Truncate(time.Second)
 	if until.Before(since) {
-		return fmt.Errorf("invalid window: %s is before %s", until, since)
+		return fmt.Errorf("invalid window: end %s is before start %s",
+			until.Format(time.RFC3339), since.Format(time.RFC3339))
 	}
-	l := &runLister{
-		c:     c,
-		path:  c.repoPath("actions/runs"),
-		visit: visit,
-		seen:  map[int64]bool{},
-		total: -1,
-	}
+	base := c.repoPath("actions/runs")
 	if q.WorkflowID != 0 {
-		l.path = c.repoPath(fmt.Sprintf("actions/workflows/%d/runs", q.WorkflowID))
+		base = c.repoPath(fmt.Sprintf("actions/workflows/%d/runs", q.WorkflowID))
 	}
-	return l.list(ctx, since, until)
+
+	// seen drops runs that a later query or page returns again.
+	seen := map[int64]bool{}
+	reached := until
+	emit := func(runs []Run) error {
+		fresh := make([]Run, 0, len(runs))
+		for _, r := range runs {
+			if !seen[r.ID] {
+				seen[r.ID] = true
+				fresh = append(fresh, r)
+				if r.CreatedAt.Before(reached) {
+					reached = r.CreatedAt
+				}
+			}
+		}
+		if len(fresh) == 0 {
+			return nil
+		}
+		return visit(RunsPage{Runs: fresh, Since: since, Until: until, Reached: reached})
+	}
+
+	for cursor := until; !cursor.Before(since); {
+		res, err := c.listRunsOnce(ctx, base, since, cursor, emit)
+		if err != nil || !res.more {
+			return err
+		}
+		if res.oldest.Before(cursor) {
+			// Ask again from the oldest second seen: it may hold runs that
+			// did not fit, and seen drops the ones already passed.
+			cursor = res.oldest
+			continue
+		}
+		// Every run returned was created in the same second, and there are
+		// more than one query can return. The rest of that second cannot be
+		// listed; move on to older runs.
+		c.onWarning(fmt.Sprintf("more than %d runs were created at %s; only the newest %d could be listed",
+			c.runCap, cursor.Format(time.RFC3339), res.listed))
+		cursor = cursor.Add(-time.Second)
+	}
+	return nil
 }
 
-type runLister struct {
-	c     *Client
-	path  string
-	visit func(RunsPage) error
-	// seen drops a run that shows up twice, as it can when runs move
-	// between pages while they are being fetched.
-	seen  map[int64]bool
-	total int
+// runsQueryResult summarizes one query of the run list.
+type runsQueryResult struct {
+	// listed is how many runs the query returned, including ones seen
+	// before.
+	listed int
+	// oldest is the creation time of the oldest run returned.
+	oldest time.Time
+	// more is true if GitHub holds runs in the window that the query did
+	// not return.
+	more bool
 }
 
-// list passes the runs created in [since, until] to visit, splitting the
-// window when GitHub would not return all of it.
-func (l *runLister) list(ctx context.Context, since, until time.Time) error {
+// listRunsOnce pages through the runs created in [since, until] and passes
+// each page to emit.
+func (c *Client) listRunsOnce(ctx context.Context, base string, since, until time.Time, emit func([]Run) error) (runsQueryResult, error) {
 	params := url.Values{}
 	params.Set("per_page", "100")
 	params.Set("exclude_pull_requests", "true")
@@ -120,47 +176,25 @@ func (l *runLister) list(ctx context.Context, since, until time.Time) error {
 		TotalCount   int   `json:"total_count"`
 		WorkflowRuns []Run `json:"workflow_runs"`
 	}
-	first, split := true, false
-	err := getPages(ctx, l.c, l.path+"?"+params.Encode(), func(p page) (bool, error) {
-		if first {
-			first = false
-			if l.total < 0 {
-				l.total = p.TotalCount
-			}
-			if p.TotalCount > l.c.runCap {
-				if until.After(since) {
-					split = true
-					return false, nil
-				}
-				// A one-second window cannot be split; keep what GitHub returns.
-				l.c.onWarning(fmt.Sprintf("%d runs were created at %s; only the first %d can be listed",
-					p.TotalCount, since.Format(time.RFC3339), l.c.runCap))
-			}
-		}
-
-		runs := make([]Run, 0, len(p.WorkflowRuns))
+	var (
+		res   runsQueryResult
+		total int
+	)
+	err := getPages(ctx, c, base+"?"+params.Encode(), func(p page) (bool, error) {
+		// The count can grow while paging if runs are created meanwhile.
+		// The page after the cap comes back empty with a count of 0, so the
+		// largest count seen is the one that holds.
+		total = max(total, p.TotalCount)
 		for _, r := range p.WorkflowRuns {
-			if !l.seen[r.ID] {
-				l.seen[r.ID] = true
-				runs = append(runs, r)
+			res.listed++
+			if res.oldest.IsZero() || r.CreatedAt.Before(res.oldest) {
+				res.oldest = r.CreatedAt
 			}
 		}
-		if len(runs) == 0 {
-			return true, nil
-		}
-		return true, l.visit(RunsPage{Runs: runs, Total: l.total})
+		return true, emit(p.WorkflowRuns)
 	})
-	if err != nil || !split {
-		return err
-	}
-
-	// [since, mid] and [mid+1s, until] cover the window without overlap at
-	// one-second precision. The newer half goes first to keep the order.
-	mid := since.Add(until.Sub(since) / 2).Truncate(time.Second)
-	if err := l.list(ctx, mid.Add(time.Second), until); err != nil {
-		return err
-	}
-	return l.list(ctx, since, mid)
+	res.more = res.listed > 0 && total > res.listed
+	return res, err
 }
 
 // ListJobs returns the jobs of every attempt of a run.
@@ -169,13 +203,21 @@ func (c *Client) ListJobs(ctx context.Context, runID int64) ([]Job, error) {
 		Jobs []Job `json:"jobs"`
 	}
 	var jobs []Job
+	// Jobs created while paging, as in a dynamic matrix, can push a job onto
+	// the next page and return it twice.
+	seen := map[int64]bool{}
 	err := getPages(ctx, c, c.repoPath(fmt.Sprintf("actions/runs/%d/jobs?filter=all&per_page=100", runID)),
 		func(p page) (bool, error) {
-			jobs = append(jobs, p.Jobs...)
+			for _, j := range p.Jobs {
+				if !seen[j.ID] {
+					seen[j.ID] = true
+					jobs = append(jobs, j)
+				}
+			}
 			return true, nil
 		})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("listing jobs of run %d: %w", runID, err)
 	}
 	return jobs, nil
 }
@@ -194,7 +236,7 @@ func (c *Client) FindWorkflow(ctx context.Context, arg string) (Workflow, error)
 		return true, nil
 	})
 	if err != nil {
-		return Workflow{}, err
+		return Workflow{}, fmt.Errorf("listing workflows: %w", err)
 	}
 
 	kinds := []struct {
