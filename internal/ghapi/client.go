@@ -5,10 +5,12 @@ package ghapi
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -19,24 +21,55 @@ import (
 	"github.com/cli/go-gh/v2/pkg/repository"
 )
 
-// requestTimeout bounds one request, including reading its body, so a
-// stalled connection fails and is retried instead of hanging.
-const requestTimeout = time.Minute
+const (
+	// requestTimeout bounds one request, including reading its body, so a
+	// stalled connection fails and is retried instead of hanging.
+	requestTimeout = time.Minute
+	// maxWait bounds every pause, apart from a second of margin added to
+	// waits for a reset. GitHub's rate-limit window is an hour, so a longer
+	// wait can only come from a bad header or clock.
+	maxWait = time.Hour
+	// defaultReserve is how many requests of the quota are left unused.
+	defaultReserve = 50
+	// defaultMaxRetries bounds retries of one request.
+	defaultMaxRetries = 5
+)
 
-// Requester issues one REST request. go-gh's *api.RESTClient implements it:
+// Errors that callers can test for with errors.Is. The returned error also
+// wraps the underlying error from go-gh.
+var (
+	// ErrNotFound means the repository, workflow or run does not exist, or
+	// the token cannot see it.
+	ErrNotFound = errors.New("not found")
+	// ErrForbidden means the token lacks permission, for example the
+	// actions:read scope on a private repository.
+	ErrForbidden = errors.New("forbidden")
+)
+
+// apiError tags an error with one of the sentinel errors above while keeping
+// its message.
+type apiError struct {
+	kind error
+	err  error
+}
+
+func (e *apiError) Error() string   { return e.err.Error() }
+func (e *apiError) Unwrap() []error { return []error{e.kind, e.err} }
+
+// requester issues one REST request. go-gh's *api.RESTClient implements it:
 // it resolves paths against the host's API URL, passes absolute URLs (such
 // as pagination links) through, adds authentication, and turns non-2xx
 // responses into *api.HTTPError.
 //
 // It cannot set per-request headers, and go-gh reports a 304 as an error, so
-// conditional requests with ETags will need a wider interface.
-type Requester interface {
+// conditional requests with ETags would need a wider interface.
+type requester interface {
 	RequestWithContext(ctx context.Context, method, path string, body io.Reader) (*http.Response, error)
 }
 
-// Clock is the source of time for waits. Tests replace it so they never
+// clock is the source of time for waits. Tests replace it so they never
 // sleep.
-type Clock interface {
+type clock interface {
 	Now() time.Time
 	// Sleep waits for d or until ctx is done, whichever comes first.
 	Sleep(ctx context.Context, d time.Duration) error
@@ -63,12 +96,12 @@ type Wait struct {
 	// left" or "GitHub API returned HTTP 502".
 	Reason   string
 	Duration time.Duration
+	// Until is when the pause ends, on the local clock.
+	Until time.Time
 }
 
 // Options configures a Client. The zero value is ready to use.
 type Options struct {
-	// Clock defaults to the system clock.
-	Clock Clock
 	// OnWait is called before every pause for a rate limit or a retry, so
 	// the caller can tell the user why nothing is happening.
 	OnWait func(Wait)
@@ -77,22 +110,23 @@ type Options struct {
 	OnWarning func(msg string)
 	// Reserve is how many requests of the hourly quota to leave unused.
 	// When that few remain, the client waits for the quota to reset, so
-	// other gh commands keep working during a long sync. Defaults to 50; a
-	// negative value keeps no reserve.
+	// other gh commands keep working during a long sync. Zero means the
+	// default of 50; a negative value keeps no reserve.
 	Reserve int
 	// MaxRetries bounds retries of one request after a rate limit, a server
-	// error or a network error. Defaults to 5; a negative value disables
-	// retries.
+	// error, a network error or a response that could not be read. Zero
+	// means the default of 5; a negative value disables retries.
 	MaxRetries int
 }
 
 // Client reads Actions data for one repository. It is not safe for
 // concurrent use: GitHub asks clients to make requests for one token
-// serially, so there is nothing to gain from it.
+// serially, so there is nothing to gain from it. Callbacks such as the one
+// passed to ListRuns may call other methods of the same Client.
 type Client struct {
-	rest       Requester
+	rest       requester
 	repo       repository.Repository
-	clock      Clock
+	clock      clock
 	onWait     func(Wait)
 	onWarning  func(string)
 	reserve    int
@@ -115,20 +149,26 @@ type quota struct {
 	reset time.Time
 }
 
-// New returns a client for repo that sends requests through rest.
-func New(rest Requester, repo repository.Repository, opts Options) *Client {
+// NewForRepo returns a client for repo that authenticates the way gh does
+// for repo's host.
+func NewForRepo(repo repository.Repository, opts Options) (*Client, error) {
+	rest, err := api.NewRESTClient(api.ClientOptions{Host: repo.Host, Timeout: requestTimeout})
+	if err != nil {
+		return nil, err
+	}
+	return newClient(rest, repo, opts), nil
+}
+
+func newClient(rest requester, repo repository.Repository, opts Options) *Client {
 	c := &Client{
 		rest:       rest,
 		repo:       repo,
-		clock:      opts.Clock,
+		clock:      realClock{},
 		onWait:     opts.OnWait,
 		onWarning:  opts.OnWarning,
-		reserve:    defaultInt(opts.Reserve, 50),
-		maxRetries: defaultInt(opts.MaxRetries, 5),
+		reserve:    defaultInt(opts.Reserve, defaultReserve),
+		maxRetries: defaultInt(opts.MaxRetries, defaultMaxRetries),
 		runCap:     1000,
-	}
-	if c.clock == nil {
-		c.clock = realClock{}
 	}
 	if c.onWait == nil {
 		c.onWait = func(Wait) {}
@@ -152,22 +192,14 @@ func defaultInt(v, def int) int {
 	}
 }
 
-// NewForRepo returns a client that authenticates the way gh does for
-// repo's host.
-func NewForRepo(repo repository.Repository, opts Options) (*Client, error) {
-	rest, err := api.NewRESTClient(api.ClientOptions{Host: repo.Host, Timeout: requestTimeout})
-	if err != nil {
-		return nil, err
-	}
-	return New(rest, repo, opts), nil
-}
-
-// Requests returns how many HTTP requests the client has sent, retries
+// Requests returns how many requests the client has attempted, retries
 // included.
 func (c *Client) Requests() int { return c.requests }
 
-// Quota returns the remaining requests and the local time the quota resets,
-// as of the last response. ok is false if no response has reported them.
+// Quota returns the remaining requests and the local time the quota resets.
+// ok is false when the last response that reported a quota is not usable:
+// none has been seen yet, the last one lacked a reset time, or the client
+// has just waited for a reset and not yet seen the new quota.
 func (c *Client) Quota() (remaining int, reset time.Time, ok bool) {
 	return c.quota.remaining, c.quota.reset, c.quota.known
 }
@@ -218,11 +250,31 @@ func (c *Client) get(ctx context.Context, path string, v any) (string, error) {
 			return "", ctx.Err()
 		}
 		if !retry || attempt >= c.maxRetries {
-			return "", err
+			return "", classify(err, retry)
 		}
 		if err := c.pause(ctx, wait); err != nil {
 			return "", err
 		}
+	}
+}
+
+// classify tags errors that callers act on differently. A 403 counts as
+// forbidden only if it was not a rate limit (retryable is false).
+func classify(err error, retryable bool) error {
+	var httpErr *api.HTTPError
+	if !errors.As(err, &httpErr) {
+		return err
+	}
+	switch httpErr.StatusCode {
+	case http.StatusNotFound:
+		return &apiError{kind: ErrNotFound, err: err}
+	case http.StatusForbidden:
+		if retryable {
+			return err
+		}
+		return &apiError{kind: ErrForbidden, err: err}
+	default:
+		return err
 	}
 }
 
@@ -231,6 +283,12 @@ func (c *Client) get(ctx context.Context, path string, v any) (string, error) {
 func (c *Client) try(ctx context.Context, path string, v any, attempt int) (next string, wait Wait, retry bool, err error) {
 	c.requests++
 	resp, err := c.rest.RequestWithContext(ctx, http.MethodGet, path, nil)
+	if err == nil && (resp.StatusCode < 200 || resp.StatusCode > 299) {
+		// go-gh already turns these into errors; this keeps the client
+		// correct with any requester.
+		err = api.HandleHTTPError(resp)
+		resp.Body.Close()
+	}
 	if err != nil {
 		var httpErr *api.HTTPError
 		if errors.As(err, &httpErr) {
@@ -238,24 +296,60 @@ func (c *Client) try(ctx context.Context, path string, v any, attempt int) (next
 			wait, retry = c.retryDelay(httpErr, attempt)
 			return "", wait, retry, err
 		}
-		// Connection resets, timeouts and the like. GET is idempotent.
-		return "", Wait{
-			Reason:   fmt.Sprintf("request failed: %v", err),
-			Duration: backoff(time.Second, 30*time.Second, attempt),
-		}, true, err
+		if !transient(err) {
+			return "", Wait{}, false, err
+		}
+		// GET is idempotent, so a request that failed in transit is safe
+		// to send again.
+		return "", c.wait(fmt.Sprintf("request failed: %v", err), backoff(time.Second, 30*time.Second, attempt)),
+			true, err
 	}
 
 	c.observe(resp.Header)
 	err = json.NewDecoder(resp.Body).Decode(v)
 	resp.Body.Close()
 	if err != nil {
-		// Usually a body cut off mid-transfer.
-		return "", Wait{
-			Reason:   "could not read the GitHub API response",
-			Duration: backoff(time.Second, 30*time.Second, attempt),
-		}, true, fmt.Errorf("reading response from %s: %w", path, err)
+		err = fmt.Errorf("reading response from %s: %w", path, err)
+		if !truncated(err) {
+			// The response is complete but not what was expected; asking
+			// again will not change it.
+			return "", Wait{}, false, err
+		}
+		return "", c.wait("could not read the GitHub API response", backoff(time.Second, 30*time.Second, attempt)),
+			true, err
 	}
 	return nextLink(resp.Header.Get("Link")), Wait{}, false, nil
+}
+
+// transient reports whether a request that failed without an HTTP status is
+// worth retrying: dropped connections, resets and timeouts are; malformed
+// URLs, certificate errors and redirect loops are not.
+func transient(err error) bool {
+	var certErr *tls.CertificateVerificationError
+	if errors.As(err, &certErr) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr)
+}
+
+// truncated reports whether a decode error means the body was cut off or
+// garbled in transit, rather than well-formed JSON of an unexpected shape.
+func truncated(err error) bool {
+	var syntaxErr *json.SyntaxError
+	return errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &syntaxErr) || transient(err)
+}
+
+// wait builds a Wait of d. Callers bound d.
+func (c *Client) wait(reason string, d time.Duration) Wait {
+	return Wait{Reason: reason, Duration: d, Until: c.clock.Now().Add(d)}
 }
 
 func (c *Client) pause(ctx context.Context, w Wait) error {
@@ -279,9 +373,20 @@ func (c *Client) observe(h http.Header) {
 	}
 	reset := time.Unix(resetUnix, 0)
 	if date, err := http.ParseTime(h.Get("Date")); err == nil {
-		reset = c.clock.Now().Add(reset.Sub(date))
+		// Bounded so a bad header cannot produce an absurd wait.
+		reset = c.clock.Now().Add(min(reset.Sub(date), maxWait))
 	}
 	c.quota = quota{known: true, remaining: remaining, reset: reset}
+}
+
+// untilReset returns how long to wait for the quota to reset, with a second
+// of margin, or zero if the reset time has passed.
+func (c *Client) untilReset() time.Duration {
+	d := c.quota.reset.Sub(c.clock.Now())
+	if d <= 0 {
+		return 0
+	}
+	return min(d, maxWait) + time.Second
 }
 
 // waitForQuota sleeps until the quota resets when no more than the reserve
@@ -290,14 +395,11 @@ func (c *Client) waitForQuota(ctx context.Context) error {
 	if !c.quota.known || c.quota.remaining > c.reserve {
 		return nil
 	}
-	d := c.quota.reset.Sub(c.clock.Now()) + time.Second
-	if d <= 0 {
+	d := c.untilReset()
+	if d == 0 {
 		return nil
 	}
-	err := c.pause(ctx, Wait{
-		Reason:   fmt.Sprintf("GitHub API rate limit: %d requests left", c.quota.remaining),
-		Duration: d,
-	})
+	err := c.pause(ctx, c.wait(fmt.Sprintf("GitHub API rate limit: %d requests left", c.quota.remaining), d))
 	// The next response reports the new quota.
 	c.quota.known = false
 	return err
@@ -308,41 +410,41 @@ func (c *Client) waitForQuota(ctx context.Context) error {
 // https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api
 // observe must already have run on err's headers.
 func (c *Client) retryDelay(err *api.HTTPError, attempt int) (Wait, bool) {
-	secondary := func() Wait {
-		// No hint from GitHub: wait at least a minute, then back off.
-		return Wait{Reason: "GitHub API secondary rate limit", Duration: backoff(time.Minute, 15*time.Minute, attempt)}
-	}
+	const secondary = "GitHub API secondary rate limit"
+	// Without a hint from GitHub, wait at least a minute, then back off.
+	noHint := backoff(time.Minute, 15*time.Minute, attempt)
 
 	switch err.StatusCode {
 	case http.StatusForbidden, http.StatusTooManyRequests:
-		if s, convErr := strconv.Atoi(err.Headers.Get("Retry-After")); convErr == nil && s >= 0 {
-			return Wait{Reason: "GitHub API secondary rate limit", Duration: time.Duration(s) * time.Second}, true
+		if s, convErr := strconv.ParseInt(err.Headers.Get("Retry-After"), 10, 64); convErr == nil && s >= 0 {
+			d := maxWait
+			if s < int64(maxWait/time.Second) {
+				// Never retry at once, even when told to.
+				d = max(time.Duration(s)*time.Second, time.Second)
+			}
+			return c.wait(secondary, d), true
 		}
 		if err.Headers.Get("X-RateLimit-Remaining") == "0" {
+			const exhausted = "GitHub API rate limit exhausted"
 			if !c.quota.known {
 				// No usable reset time in the response.
-				w := secondary()
-				w.Reason = "GitHub API rate limit exhausted"
-				return w, true
+				return c.wait(exhausted, noHint), true
 			}
-			d := c.quota.reset.Sub(c.clock.Now()) + time.Second
-			return Wait{Reason: "GitHub API rate limit exhausted", Duration: max(d, time.Second)}, true
+			return c.wait(exhausted, max(c.untilReset(), time.Second)), true
 		}
 		msg := strings.ToLower(err.Message)
 		if err.StatusCode == http.StatusTooManyRequests ||
 			strings.Contains(msg, "secondary rate limit") ||
 			// Older GitHub Enterprise Server releases word it this way.
 			strings.Contains(msg, "abuse detection") {
-			return secondary(), true
+			return c.wait(secondary, noHint), true
 		}
 		// A plain 403 is a permission problem; retrying will not help.
 		return Wait{}, false
 	case http.StatusInternalServerError, http.StatusBadGateway,
 		http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		return Wait{
-			Reason:   fmt.Sprintf("GitHub API returned HTTP %d", err.StatusCode),
-			Duration: backoff(time.Second, 30*time.Second, attempt),
-		}, true
+		return c.wait(fmt.Sprintf("GitHub API returned HTTP %d", err.StatusCode),
+			backoff(time.Second, 30*time.Second, attempt)), true
 	default:
 		return Wait{}, false
 	}
