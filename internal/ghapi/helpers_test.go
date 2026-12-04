@@ -46,6 +46,12 @@ func (f *fakeClock) Sleep(ctx context.Context, d time.Duration) error {
 	return nil
 }
 
+func (f *fakeClock) sleeps() []time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]time.Duration(nil), f.slept...)
+}
+
 // redirect sends every request to target, keeping its path and query. The
 // client under test still builds real api.github.com URLs, and pagination
 // links in responses can use them too.
@@ -62,6 +68,10 @@ func (r redirect) RoundTrip(req *http.Request) (*http.Response, error) {
 // reaches it through go-gh's REST client, as in production.
 func newTestClient(t *testing.T, handler http.Handler, opts Options) *Client {
 	t.Helper()
+	// go-gh reads api_host from the gh config; keep the developer's config
+	// out of the tests.
+	t.Setenv("GH_CONFIG_DIR", t.TempDir())
+
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 	target, err := url.Parse(srv.URL)
@@ -81,6 +91,20 @@ func newTestClient(t *testing.T, handler http.Handler, opts Options) *Client {
 		opts.Clock = &fakeClock{now: t0}
 	}
 	return New(rest, nodeRepo, opts)
+}
+
+// collectRuns lists runs and returns them with the Total of every page.
+func collectRuns(ctx context.Context, c *Client, q RunsQuery) ([]Run, []int, error) {
+	var (
+		runs   []Run
+		totals []int
+	)
+	err := c.ListRuns(ctx, q, func(p RunsPage) error {
+		runs = append(runs, p.Runs...)
+		totals = append(totals, p.Total)
+		return nil
+	})
+	return runs, totals, err
 }
 
 // serveFile responds with a recorded fixture from testdata.

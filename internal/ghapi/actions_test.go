@@ -2,10 +2,13 @@ package ghapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -20,7 +23,7 @@ func TestListRunsDecodesRecordedRuns(t *testing.T) {
 		serveFile(t, w, "runs.json")
 	}), Options{})
 
-	runs, err := c.ListRuns(context.Background(), RunsQuery{
+	runs, totals, err := collectRuns(context.Background(), c, RunsQuery{
 		WorkflowID: 195165314,
 		Since:      time.Date(2026, 12, 3, 16, 0, 0, 0, time.UTC),
 		Until:      time.Date(2026, 12, 3, 16, 30, 0, 0, time.UTC),
@@ -29,7 +32,7 @@ func TestListRunsDecodesRecordedRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if want := "created=2026-12-03T16%3A00%3A00Z..2026-12-03T16%3A30%3A00Z&per_page=100"; gotQuery != want {
+	if want := "created=2026-12-03T16%3A00%3A00Z..2026-12-03T16%3A30%3A00Z&exclude_pull_requests=true&per_page=100"; gotQuery != want {
 		t.Errorf("query = %s, want %s", gotQuery, want)
 	}
 	if gotAuth != "token "+testToken {
@@ -37,6 +40,9 @@ func TestListRunsDecodesRecordedRuns(t *testing.T) {
 	}
 	if len(runs) != 7 {
 		t.Fatalf("got %d runs, want 7", len(runs))
+	}
+	if !slices.Equal(totals, []int{7}) {
+		t.Errorf("page totals = %v, want [7]", totals)
 	}
 
 	var rerun Run
@@ -69,10 +75,25 @@ func TestListRunsDecodesRecordedRuns(t *testing.T) {
 	if conclusions["cancelled"] != 3 || conclusions["action_required"] != 1 || conclusions["success"] != 3 {
 		t.Errorf("conclusions = %v, want 3 cancelled, 1 action_required, 3 success", conclusions)
 	}
-	for i := 1; i < len(runs); i++ {
-		if runs[i].CreatedAt.After(runs[i-1].CreatedAt) {
-			t.Fatalf("runs not sorted newest first at %d", i)
-		}
+}
+
+func TestListRunsQueriesUTCWholeSeconds(t *testing.T) {
+	var got string
+	c := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.URL.Query().Get("created")
+		writeJSON(w, http.StatusOK, `{"total_count":0,"workflow_runs":[]}`)
+	}), Options{})
+
+	plus2 := time.FixedZone("UTC+2", 2*60*60)
+	_, _, err := collectRuns(context.Background(), c, RunsQuery{
+		Since: time.Date(2026, 12, 3, 12, 0, 0, 750_000_000, plus2),
+		Until: time.Date(2026, 12, 3, 12, 30, 0, 250_000_000, plus2),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "2026-12-03T10:00:00Z..2026-12-03T10:30:00Z"; got != want {
+		t.Errorf("created = %q, want %q", got, want)
 	}
 }
 
@@ -118,7 +139,7 @@ func TestListJobsDecodesRecordedRerun(t *testing.T) {
 	}
 }
 
-func TestFindWorkflow(t *testing.T) {
+func TestFindWorkflowRecorded(t *testing.T) {
 	c := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		serveFile(t, w, "workflows.json")
 	}), Options{})
@@ -154,6 +175,40 @@ func TestFindWorkflow(t *testing.T) {
 	}
 }
 
+func TestFindWorkflowPrefersPathThenFileName(t *testing.T) {
+	c := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, `{"total_count":4,"workflows":[
+			{"id":1,"name":"ci.yml","path":".github/workflows/legacy.yml"},
+			{"id":2,"name":"CI","path":".github/workflows/ci.yml"},
+			{"id":3,"name":"Deploy","path":".github/workflows/deploy.yml"},
+			{"id":4,"name":"Deploy (nested)","path":"other/deploy.yml"}
+		]}`)
+	}), Options{})
+
+	tests := []struct {
+		arg     string
+		wantID  int64
+		wantErr string
+	}{
+		// A file name wins over another workflow's display name.
+		{arg: "ci.yml", wantID: 2},
+		{arg: ".github/workflows/deploy.yml", wantID: 3},
+		{arg: "deploy.yml", wantErr: "matches 2 workflows (.github/workflows/deploy.yml, other/deploy.yml); use the full path instead"},
+	}
+	for _, tt := range tests {
+		got, err := c.FindWorkflow(context.Background(), tt.arg)
+		if tt.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("FindWorkflow(%q) error = %v, want it to contain %q", tt.arg, err, tt.wantErr)
+			}
+			continue
+		}
+		if err != nil || got.ID != tt.wantID {
+			t.Errorf("FindWorkflow(%q) = %d, %v; want %d", tt.arg, got.ID, err, tt.wantID)
+		}
+	}
+}
+
 func TestListJobsFollowsPagination(t *testing.T) {
 	const pages = 3
 	c := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -186,26 +241,44 @@ func TestListJobsFollowsPagination(t *testing.T) {
 	}
 }
 
+func TestPaginationLoopIsAnError(t *testing.T) {
+	c := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Link", `<https://api.github.com/repos/nodejs/node/actions/runs/1/jobs?filter=all&per_page=100&page=2>; rel="next"`)
+		writeJSON(w, http.StatusOK, `{"jobs":[{"id":1}]}`)
+	}), Options{})
+
+	_, err := c.ListJobs(context.Background(), 1)
+	if err == nil || !strings.Contains(err.Error(), "pagination loop") {
+		t.Fatalf("error = %v, want a pagination loop error", err)
+	}
+	if c.Requests() != 2 {
+		t.Errorf("made %d requests, want 2", c.Requests())
+	}
+}
+
 // runList simulates the run list endpoint over a fixed set of creation
-// times, including GitHub's cap of 1,000 results per filtered query.
+// times, including GitHub's cap on results per filtered query.
 type runList struct {
 	t       *testing.T
+	cap     int
 	created []time.Time // run i has ID i+1
+
+	mu      sync.Mutex
 	queries int
+	// leaves are the windows that were listed in full, not split.
+	leaves [][2]time.Time
 }
 
 func (s *runList) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.queries++
+
 	q := r.URL.Query()
 	from, to, ok := strings.Cut(q.Get("created"), "..")
-	if !ok {
-		s.t.Errorf("created = %q, want a range", q.Get("created"))
-		w.WriteHeader(http.StatusTeapot)
-		return
-	}
 	since, err1 := time.Parse(time.RFC3339, from)
 	until, err2 := time.Parse(time.RFC3339, to)
-	if err1 != nil || err2 != nil {
+	if !ok || err1 != nil || err2 != nil {
 		s.t.Errorf("bad created range %q", q.Get("created"))
 		w.WriteHeader(http.StatusTeapot)
 		return
@@ -219,13 +292,17 @@ func (s *runList) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	total := len(match)
-	match = match[:min(len(match), maxRunsPerQuery)]
+	match = match[:min(len(match), s.cap)]
 
 	page, _ := strconv.Atoi(q.Get("page"))
 	if page == 0 {
 		page = 1
+		if total <= s.cap {
+			s.leaves = append(s.leaves, [2]time.Time{since, until})
+		}
 	}
-	start, end := min((page-1)*100, len(match)), min(page*100, len(match))
+	const perPage = 100
+	start, end := min((page-1)*perPage, len(match)), min(page*perPage, len(match))
 	if end < len(match) {
 		next := *r.URL
 		next.Scheme, next.Host = "https", "api.github.com"
@@ -238,21 +315,10 @@ func (s *runList) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		total, strings.Join(match[start:end], ",")))
 }
 
-func TestListRunsSplitsWindowsOverTheCap(t *testing.T) {
-	since := t0.Add(-10 * 24 * time.Hour)
-	sim := &runList{t: t}
-	// 2,500 runs, one every 5 minutes and 45 seconds: well over the cap for
-	// the whole window, so it has to be split at least twice.
-	for i := range 2500 {
-		sim.created = append(sim.created, since.Add(time.Duration(i)*345*time.Second))
-	}
-	var notes []string
-	c := newTestClient(t, sim, Options{Notify: func(m string) { notes = append(notes, m) }})
-
-	runs, err := c.ListRuns(context.Background(), RunsQuery{Since: since, Until: t0})
-	if err != nil {
-		t.Fatal(err)
-	}
+// checkAllRunsOnceNewestFirst fails unless runs holds every simulated run
+// exactly once, newest first.
+func checkAllRunsOnceNewestFirst(t *testing.T, sim *runList, runs []Run) {
+	t.Helper()
 	if len(runs) != len(sim.created) {
 		t.Fatalf("got %d runs, want %d", len(runs), len(sim.created))
 	}
@@ -261,8 +327,31 @@ func TestListRunsSplitsWindowsOverTheCap(t *testing.T) {
 			t.Fatalf("run %d has ID %d, want %d (all runs, newest first, no duplicates)", i, r.ID, want)
 		}
 	}
-	if len(notes) != 0 {
-		t.Errorf("unexpected notices: %v", notes)
+}
+
+func TestListRunsSplitsWindowsOverTheCap(t *testing.T) {
+	since := t0.Add(-10 * 24 * time.Hour)
+	sim := &runList{t: t, cap: 1000}
+	// 2,500 runs over ten days: well over the cap for the whole window, so
+	// it has to be split at least twice.
+	for i := range 2500 {
+		sim.created = append(sim.created, since.Add(time.Duration(i)*345*time.Second))
+	}
+	var warnings []string
+	c := newTestClient(t, sim, Options{OnWarning: func(m string) { warnings = append(warnings, m) }})
+
+	runs, totals, err := collectRuns(context.Background(), c, RunsQuery{Since: since, Until: t0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkAllRunsOnceNewestFirst(t, sim, runs)
+	for _, total := range totals {
+		if total != 2500 {
+			t.Fatalf("page totals = %v, want 2500 on every page", totals)
+		}
+	}
+	if len(warnings) != 0 {
+		t.Errorf("unexpected warnings: %v", warnings)
 	}
 	// 2,500 runs need at least 25 pages, plus one discarded first page per
 	// split. Fetching far more would mean the split is wasteful.
@@ -271,29 +360,132 @@ func TestListRunsSplitsWindowsOverTheCap(t *testing.T) {
 	}
 }
 
-func TestListRunsWarnsWhenOneSecondHoldsTooMany(t *testing.T) {
-	sim := &runList{t: t}
-	for range 1001 {
-		sim.created = append(sim.created, t0)
+func TestListRunsSplitHalvesTileTheWindow(t *testing.T) {
+	// One run every second, with a cap of 10, forces many nested splits
+	// and puts a run on every split boundary.
+	since := t0
+	until := t0.Add(199 * time.Second)
+	sim := &runList{t: t, cap: 10}
+	for i := range 200 {
+		sim.created = append(sim.created, since.Add(time.Duration(i)*time.Second))
 	}
-	var notes []string
-	c := newTestClient(t, sim, Options{Notify: func(m string) { notes = append(notes, m) }})
+	c := newTestClient(t, sim, Options{})
+	c.runCap = sim.cap
 
-	runs, err := c.ListRuns(context.Background(), RunsQuery{Since: t0.Add(-time.Hour), Until: t0})
+	runs, _, err := collectRuns(context.Background(), c, RunsQuery{Since: since, Until: until})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(runs) != maxRunsPerQuery {
-		t.Errorf("got %d runs, want the %d GitHub returns", len(runs), maxRunsPerQuery)
+	checkAllRunsOnceNewestFirst(t, sim, runs)
+
+	// The windows listed in full must cover [since, until] with no gap and
+	// no overlap. Deduplication would hide an overlap in the runs alone.
+	leaves := slices.Clone(sim.leaves)
+	slices.SortFunc(leaves, func(a, b [2]time.Time) int { return a[0].Compare(b[0]) })
+	next := since
+	for _, l := range leaves {
+		if !l[0].Equal(next) {
+			t.Fatalf("window starting %s follows one ending %s: want it to start at %s",
+				l[0].Format(time.TimeOnly), next.Add(-time.Second).Format(time.TimeOnly), next.Format(time.TimeOnly))
+		}
+		next = l[1].Add(time.Second)
 	}
-	if len(notes) != 1 || !strings.Contains(notes[0], "1001 runs were created at") {
-		t.Errorf("notices = %q, want one about the 1001 runs", notes)
+	if !next.Add(-time.Second).Equal(until) {
+		t.Fatalf("windows end at %s, want %s", next.Add(-time.Second), until)
+	}
+}
+
+func TestListRunsWarnsWhenOneSecondHoldsTooMany(t *testing.T) {
+	sim := &runList{t: t, cap: 1000}
+	for range 1001 {
+		sim.created = append(sim.created, t0)
+	}
+	var warnings []string
+	c := newTestClient(t, sim, Options{OnWarning: func(m string) { warnings = append(warnings, m) }})
+
+	runs, _, err := collectRuns(context.Background(), c, RunsQuery{Since: t0.Add(-time.Hour), Until: t0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1000 {
+		t.Errorf("got %d runs, want the 1000 GitHub returns", len(runs))
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "1001 runs were created at") {
+		t.Errorf("warnings = %q, want one about the 1001 runs", warnings)
+	}
+}
+
+func TestListRunsStopsOnVisitError(t *testing.T) {
+	sim := &runList{t: t, cap: 1000}
+	for i := range 250 {
+		sim.created = append(sim.created, t0.Add(time.Duration(i)*time.Second))
+	}
+	c := newTestClient(t, sim, Options{})
+
+	stop := errors.New("disk full")
+	pages := 0
+	err := c.ListRuns(context.Background(), RunsQuery{Since: t0, Until: t0.Add(time.Hour)}, func(RunsPage) error {
+		pages++
+		return stop
+	})
+	if !errors.Is(err, stop) {
+		t.Fatalf("error = %v, want the visit error", err)
+	}
+	if pages != 1 || sim.queries != 1 {
+		t.Errorf("visited %d pages with %d requests, want 1 and 1", pages, sim.queries)
+	}
+}
+
+func TestListRunsStopsWhenCancelledBetweenPages(t *testing.T) {
+	sim := &runList{t: t, cap: 1000}
+	for i := range 250 {
+		sim.created = append(sim.created, t0.Add(time.Duration(i)*time.Second))
+	}
+	c := newTestClient(t, sim, Options{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	err := c.ListRuns(ctx, RunsQuery{Since: t0, Until: t0.Add(time.Hour)}, func(RunsPage) error {
+		cancel()
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	if sim.queries != 1 {
+		t.Errorf("made %d requests after cancelling, want 1 in total", sim.queries)
 	}
 }
 
 func TestListRunsRejectsInvertedWindow(t *testing.T) {
 	c := New(nil, nodeRepo, Options{})
-	if _, err := c.ListRuns(context.Background(), RunsQuery{Since: t0, Until: t0.Add(-time.Second)}); err == nil {
+	err := c.ListRuns(context.Background(), RunsQuery{Since: t0, Until: t0.Add(-time.Second)}, func(RunsPage) error { return nil })
+	if err == nil {
 		t.Fatal("ListRuns() with Until before Since succeeded, want an error")
+	}
+}
+
+func TestListRunsPassesEachRunOnce(t *testing.T) {
+	// A run created while the list is paged pushes the others down, so the
+	// last run of page 1 shows up again at the top of page 2.
+	c := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") == "" {
+			w.Header().Set("Link", `<https://api.github.com/repos/nodejs/node/actions/runs?page=2>; rel="next"`)
+			writeJSON(w, http.StatusOK, `{"total_count":3,"workflow_runs":[{"id":3},{"id":2}]}`)
+			return
+		}
+		writeJSON(w, http.StatusOK, `{"total_count":3,"workflow_runs":[{"id":2},{"id":1}]}`)
+	}), Options{})
+
+	runs, _, err := collectRuns(context.Background(), c, RunsQuery{Since: t0, Until: t0.Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []int64
+	for _, r := range runs {
+		ids = append(ids, r.ID)
+	}
+	if !slices.Equal(ids, []int64{3, 2, 1}) {
+		t.Errorf("run IDs = %v, want [3 2 1]", ids)
 	}
 }
