@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/cli/go-gh/v2/pkg/api"
 )
 
 // Run is a workflow run as the run list reports it: the state of its latest
@@ -198,7 +200,28 @@ func (c *Client) listRunsOnce(ctx context.Context, base string, since, until tim
 }
 
 // ListJobs returns the jobs of every attempt of a run.
+//
+// If a page still fails with a server error after its retries, ListJobs
+// lists the run again from the first page at the next smaller page size,
+// since offsets change with the page size. The error from the smallest size
+// is returned if every size fails.
 func (c *Client) ListJobs(ctx context.Context, runID int64) ([]Job, error) {
+	var err error
+	for i, size := range c.jobPageSizes {
+		var jobs []Job
+		jobs, err = c.listJobsAt(ctx, runID, size)
+		if err == nil {
+			return jobs, nil
+		}
+		if !serverError(err) || i == len(c.jobPageSizes)-1 {
+			break
+		}
+	}
+	return nil, fmt.Errorf("listing jobs of run %d: %w", runID, err)
+}
+
+// listJobsAt lists the jobs of a run at size jobs per page.
+func (c *Client) listJobsAt(ctx context.Context, runID int64, size int) ([]Job, error) {
 	type page struct {
 		Jobs []Job `json:"jobs"`
 	}
@@ -206,7 +229,7 @@ func (c *Client) ListJobs(ctx context.Context, runID int64) ([]Job, error) {
 	// Jobs created while paging, as in a dynamic matrix, can push a job onto
 	// the next page and return it twice.
 	seen := map[int64]bool{}
-	err := getPages(ctx, c, c.repoPath(fmt.Sprintf("actions/runs/%d/jobs?filter=all&per_page=100", runID)),
+	err := getPages(ctx, c, c.repoPath(fmt.Sprintf("actions/runs/%d/jobs?filter=all&per_page=%d", runID, size)),
 		func(p page) (bool, error) {
 			for _, j := range p.Jobs {
 				if !seen[j.ID] {
@@ -216,10 +239,13 @@ func (c *Client) ListJobs(ctx context.Context, runID int64) ([]Job, error) {
 			}
 			return true, nil
 		})
-	if err != nil {
-		return nil, fmt.Errorf("listing jobs of run %d: %w", runID, err)
-	}
-	return jobs, nil
+	return jobs, err
+}
+
+// serverError reports whether err is an HTTP 5xx from GitHub.
+func serverError(err error) bool {
+	var httpErr *api.HTTPError
+	return errors.As(err, &httpErr) && httpErr.StatusCode >= 500 && httpErr.StatusCode <= 599
 }
 
 // FindWorkflow returns the workflow that arg names, such as
