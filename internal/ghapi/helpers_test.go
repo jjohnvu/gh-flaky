@@ -103,18 +103,19 @@ func newTestClientTimeout(t *testing.T, handler http.Handler, opts Options, time
 	return c
 }
 
-// collectRuns lists runs and returns them with every page.
-func collectRuns(ctx context.Context, c *Client, q RunsQuery) ([]Run, []RunsPage, error) {
+// collectRuns lists runs and returns them with every page and whether the
+// listing was complete.
+func collectRuns(ctx context.Context, c *Client, q RunsQuery) ([]Run, []RunsPage, bool, error) {
 	var (
 		runs  []Run
 		pages []RunsPage
 	)
-	err := c.ListRuns(ctx, q, func(p RunsPage) error {
+	complete, err := c.ListRuns(ctx, q, func(p RunsPage) error {
 		runs = append(runs, p.Runs...)
 		pages = append(pages, p)
 		return nil
 	})
-	return runs, pages, err
+	return runs, pages, complete, err
 }
 
 // serveFile responds with a recorded fixture from testdata.

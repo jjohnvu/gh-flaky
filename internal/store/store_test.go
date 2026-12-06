@@ -352,14 +352,25 @@ func TestPrune(t *testing.T) {
 
 	// Runs 2, 3 and 4 are in the window and workflow; only 3 was listed.
 	w := Window{Since: t0, Until: t0.Add(time.Hour), WorkflowID: 7}
-	n, err := r.Prune(ctx, w, map[int64]bool{3: true})
+	all := window(-time.Hour, 2*time.Hour)
+	n, err := r.Unlisted(ctx, w, map[int64]bool{3: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Errorf("Unlisted = %d, want 2", n)
+	}
+	if got := ids(load(t, r, all)); !reflect.DeepEqual(got, []int64{4, 5, 3, 2, 1}) {
+		t.Errorf("after Unlisted, Load = %v, want every run kept", got)
+	}
+
+	n, err = r.Prune(ctx, w, map[int64]bool{3: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if n != 2 {
 		t.Errorf("Prune removed %d runs, want 2", n)
 	}
-	all := window(-time.Hour, 2*time.Hour)
 	if got := ids(load(t, r, all)); !reflect.DeepEqual(got, []int64{5, 3, 1}) {
 		t.Errorf("after Prune, Load = %v, want [5 3 1]", got)
 	}
