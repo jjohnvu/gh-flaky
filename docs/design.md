@@ -261,6 +261,26 @@ and 1,500 job requests.
 - `500`, `502`, `503`, `504`, a dropped connection or a response cut off
   mid-body: retry after one second, doubling up to 30. Each request times
   out after a minute, so a stalled connection is retried too.
+- A jobs page that still fails with a `5xx` after its retries is retried at
+  a smaller page size. GitHub can fail one page of a large run every time
+  at 100 jobs per page and serve the same jobs in smaller pages: page 2 of
+  containerd run 47182269907, which has 176 jobs, returned `502` on every
+  try in December 2026, while pages of 50 and 30 all worked. `ListJobs`
+  then lists the run again from page 1 at 50 jobs per page, and then at
+  25, since offsets change with the page size. Each listing starts afresh,
+  so jobs come from one consistent listing, and drops jobs repeated across
+  its own pages. Every page keeps the usual retries, and the fallback adds
+  no wait of its own. If every size fails, the error from the smallest is
+  returned, so an outage costs three times the requests before the sync
+  stops. Other errors, such as a `404` or `403`, are returned at once.
+- The run list has no such fallback. A run in it has a fixed shape with no
+  nested list (`exclude_pull_requests` drops the pull requests), so a page
+  of 100 runs weighs about the same in any repository. A job carries its
+  `steps`, so a page of jobs grows with the workflow, which is what made
+  containerd's page fail. The run list of nodejs/node and containerd pages
+  fine at 100. If a run page ever fails this way, the same fallback could
+  apply per query, since runs already passed to the caller are dropped by
+  ID.
 - Errors that retrying cannot fix fail at once: a malformed URL, a
   certificate error, a redirect loop, and a complete response of the wrong
   shape. So does any other `403`, which is a permission problem. A request
@@ -292,7 +312,8 @@ standard `testing` package.
   and error handling are as in production, to an `httptest` server. It
   serves responses recorded from nodejs/node and trimmed to the fields
   gh-flaky reads (`internal/ghapi/testdata/record.sh` re-records them), and
-  simulated responses for pagination, the 1,000-run cap and rate limits. A
+  simulated responses for pagination, the 1,000-run cap, rate limits and a
+  jobs page that only fails at 100 per page. A
   fake clock records every wait instead of sleeping. Each test points
   `GH_CONFIG_DIR` at an empty directory, so the developer's gh config
   cannot change the results.

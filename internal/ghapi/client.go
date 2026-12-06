@@ -134,6 +134,11 @@ type Client struct {
 	// runCap is how many runs the run list returns for one filtered query.
 	// It is a field only so tests can lower it.
 	runCap int
+	// jobPageSizes are the page sizes ListJobs tries, largest first. GitHub
+	// can fail with a 5xx on a page of a large run at 100 jobs per page,
+	// every time, while serving the same jobs in smaller pages. It is a
+	// field only so tests can change it.
+	jobPageSizes []int
 
 	quota    quota
 	requests int
@@ -169,6 +174,8 @@ func newClient(rest requester, repo repository.Repository, opts Options) *Client
 		reserve:    defaultInt(opts.Reserve, defaultReserve),
 		maxRetries: defaultInt(opts.MaxRetries, defaultMaxRetries),
 		runCap:     1000,
+
+		jobPageSizes: []int{100, 50, 25},
 	}
 	if c.onWait == nil {
 		c.onWait = func(Wait) {}

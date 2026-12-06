@@ -334,6 +334,9 @@ func TestRetries(t *testing.T) {
 				MaxRetries: tt.maxRetries,
 				OnWait:     func(w Wait) { waits = append(waits, w) },
 			}, clock)
+			// These cases are about the retries of one request, not the
+			// smaller page sizes ListJobs falls back to after them.
+			c.jobPageSizes = []int{100}
 
 			_, err := c.ListJobs(context.Background(), 1)
 			if tt.wantErr != "" {

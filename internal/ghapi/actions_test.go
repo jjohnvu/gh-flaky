@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/cli/go-gh/v2/pkg/api"
 )
 
 const runsPath = "/repos/nodejs/node/actions/runs"
@@ -217,6 +219,157 @@ func TestListJobsDropsDuplicates(t *testing.T) {
 	}
 	if !slices.Equal(ids, []int64{1, 2, 3}) {
 		t.Errorf("job IDs = %v, want [1 2 3]", ids)
+	}
+}
+
+// jobsServer serves a run of total jobs, numbered from 1, at the page size
+// each request asks for. fail picks the requests to answer with status
+// instead. It records the per_page and page of every request.
+type jobsServer struct {
+	t      *testing.T
+	total  int
+	fail   func(perPage, page int) bool
+	status int
+	// overlap repeats the last job of the previous page at the top of every
+	// page but the first, as when a job is created while paging.
+	overlap bool
+
+	mu       sync.Mutex
+	requests []string
+}
+
+func (s *jobsServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	perPage, _ := strconv.Atoi(r.URL.Query().Get("per_page"))
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	if page == 0 {
+		page = 1
+	}
+	s.mu.Lock()
+	s.requests = append(s.requests, fmt.Sprintf("%d/%d", perPage, page))
+	s.mu.Unlock()
+	if perPage <= 0 {
+		s.t.Errorf("request without per_page: %s", r.URL)
+		w.WriteHeader(http.StatusTeapot)
+		return
+	}
+	if s.fail(perPage, page) {
+		writeJSON(w, s.status, `{"message":"Server Error"}`)
+		return
+	}
+
+	first := (page-1)*perPage + 1
+	last := min(page*perPage, s.total)
+	if s.overlap && page > 1 {
+		first--
+	}
+	ids := make([]string, 0, last-first+1)
+	for id := first; id <= last; id++ {
+		ids = append(ids, fmt.Sprintf(`{"id":%d}`, id))
+	}
+	if last < s.total {
+		w.Header().Set("Link", fmt.Sprintf(
+			`<https://api.github.com/repositories/27193779/actions/runs/1/jobs?filter=all&per_page=%d&page=%d>; rel="next"`,
+			perPage, page+1))
+	}
+	writeJSON(w, http.StatusOK, fmt.Sprintf(`{"total_count":%d,"jobs":[%s]}`, s.total, strings.Join(ids, ",")))
+}
+
+func (s *jobsServer) log() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.requests)
+}
+
+func TestListJobsFallsBackToSmallerPages(t *testing.T) {
+	// containerd run 47182269907 in December 2026: 176 jobs, and page 2 at
+	// 100 per page fails with a 502 every time.
+	srv := &jobsServer{
+		t:       t,
+		total:   176,
+		fail:    func(perPage, page int) bool { return perPage == 100 && page == 2 },
+		status:  http.StatusBadGateway,
+		overlap: true,
+	}
+	clock := &fakeClock{now: t0}
+	c := newTestClient(t, srv, Options{}, clock)
+
+	jobs, err := c.ListJobs(context.Background(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 176 {
+		t.Fatalf("got %d jobs, want 176", len(jobs))
+	}
+	for i, j := range jobs {
+		if j.ID != int64(i+1) {
+			t.Fatalf("job %d has ID %d, want %d", i, j.ID, i+1)
+		}
+	}
+
+	want := []string{"100/1", "100/2", "100/2", "100/2", "100/2", "100/2", "100/2", "50/1", "50/2", "50/3", "50/4"}
+	if got := srv.log(); !slices.Equal(got, want) {
+		t.Errorf("requests (per_page/page) = %v, want %v", got, want)
+	}
+	// The retries of the failing page are unchanged; the fallback adds no
+	// wait of its own.
+	wantSleeps := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second}
+	if got := clock.sleeps(); !slices.Equal(got, wantSleeps) {
+		t.Errorf("slept %v, want %v", got, wantSleeps)
+	}
+}
+
+func TestListJobsFallbackFailsAtEverySize(t *testing.T) {
+	srv := &jobsServer{
+		t:      t,
+		total:  176,
+		fail:   func(perPage, page int) bool { return page == 2 },
+		status: http.StatusBadGateway,
+	}
+	clock := &fakeClock{now: t0}
+	c := newTestClient(t, srv, Options{MaxRetries: 1}, clock)
+
+	jobs, err := c.ListJobs(context.Background(), 1)
+	if err == nil || jobs != nil {
+		t.Fatalf("ListJobs() = %d jobs, %v; want no jobs and an error", len(jobs), err)
+	}
+	if want := "listing jobs of run 1: HTTP 502"; !strings.Contains(err.Error(), want) {
+		t.Errorf("error = %v, want it to contain %q", err, want)
+	}
+	var httpErr *api.HTTPError
+	if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusBadGateway {
+		t.Errorf("error = %v, want an *api.HTTPError with status 502", err)
+	}
+	if !strings.Contains(err.Error(), "per_page=25") {
+		t.Errorf("error = %v, want the error from the smallest page size", err)
+	}
+
+	want := []string{"100/1", "100/2", "100/2", "50/1", "50/2", "50/2", "25/1", "25/2", "25/2"}
+	if got := srv.log(); !slices.Equal(got, want) {
+		t.Errorf("requests (per_page/page) = %v, want %v", got, want)
+	}
+	if got := len(clock.sleeps()); got != 3 {
+		t.Errorf("slept %d times, want one retry per page size", got)
+	}
+}
+
+func TestListJobsDoesNotFallBackOnClientErrors(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusForbidden, http.StatusUnprocessableEntity} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			srv := &jobsServer{
+				t:      t,
+				total:  176,
+				fail:   func(perPage, page int) bool { return page == 2 },
+				status: status,
+			}
+			c := newTestClient(t, srv, Options{})
+
+			if _, err := c.ListJobs(context.Background(), 1); err == nil {
+				t.Fatal("ListJobs() succeeded, want an error")
+			}
+			if got, want := srv.log(), []string{"100/1", "100/2"}; !slices.Equal(got, want) {
+				t.Errorf("requests (per_page/page) = %v, want %v", got, want)
+			}
+		})
 	}
 }
 
