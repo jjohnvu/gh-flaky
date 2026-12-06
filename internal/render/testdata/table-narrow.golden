@@ -1,7 +1,7 @@
 Flaky jobs in octo/widgets, 2026-11-03 to 2026-12-03 (3,242 runs)
 
 JOB          WORKFLOW  EVENT              FLAKY  RATE  RERUNS  WASTED  PASS-FAIL
-test (ub...  Test      pull_request  3 of 1,071  0.3%       3   1h29m          1
+test...f 4)  Test      pull_request  3 of 1,071  0.3%       3   1h29m          1
 lint         Lint      push             1 of 40  2.5%       1   1m35s          0
 
-2 flaky jobs failed 4 times before passing, wasting 1h30m of CI time.
+2 flaky jobs failed 4 times before passing, wasting 1h31m of CI time.

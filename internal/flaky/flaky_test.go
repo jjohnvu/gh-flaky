@@ -65,7 +65,9 @@ func TestAnalyzeSingleKey(t *testing.T) {
 	tests := []struct {
 		name  string
 		execs []Execution
-		want  Stats // Key and Failures are not compared; see wantFailures.
+		// wantKey is the key of the result; testKey when zero.
+		wantKey Key
+		want    Stats // Key and Failures are not compared; see wantFailures.
 		// wantFailures lists the (run, attempt) of each expected flaky failure.
 		wantFailures [][2]int
 	}{
@@ -106,6 +108,45 @@ func TestAnalyzeSingleKey(t *testing.T) {
 			},
 			want:         Stats{Commits: 1, FlakyCommits: 1, Executions: 2, Wasted: 6 * time.Minute},
 			wantFailures: [][2]int{{1, 1}},
+		},
+		{
+			name: "a later run cures only for events whose runs repeat their input",
+			execs: []Execution{
+				withEvent(ex(1, 1, "failure", 6), "schedule"), withEvent(ex(2, 1, "success", 5), "schedule"),
+			},
+			wantKey: Key{Workflow: testKey.Workflow, Name: testKey.Name, Event: "schedule"},
+			want:    Stats{Commits: 1, Executions: 2},
+		},
+		{
+			name: "a re-run cures for any event",
+			execs: []Execution{
+				withEvent(ex(1, 1, "failure", 6), "issue_comment"), withEvent(ex(1, 2, "success", 5), "issue_comment"),
+				// A pass in another run does not cure the failure that
+				// follows it in this one, and a failure after it is not
+				// pass-then-fail.
+				withEvent(ex(2, 1, "failure", 3), "issue_comment"),
+			},
+			wantKey:      Key{Workflow: testKey.Workflow, Name: testKey.Name, Event: "issue_comment"},
+			want:         Stats{Commits: 1, FlakyCommits: 1, Executions: 3, Wasted: 6 * time.Minute},
+			wantFailures: [][2]int{{1, 1}},
+		},
+		{
+			name: "a later run cures on merge_group",
+			execs: []Execution{
+				withEvent(ex(1, 1, "failure", 6), "merge_group"), withEvent(ex(2, 1, "success", 5), "merge_group"),
+			},
+			wantKey:      Key{Workflow: testKey.Workflow, Name: testKey.Name, Event: "merge_group"},
+			want:         Stats{Commits: 1, FlakyCommits: 1, Executions: 2, Wasted: 6 * time.Minute},
+			wantFailures: [][2]int{{1, 1}},
+		},
+		{
+			name: "a later pull_request run does not cure",
+			execs: []Execution{
+				withEvent(ex(1, 1, "failure", 6), "pull_request"), withEvent(ex(2, 1, "success", 5), "pull_request"),
+				withEvent(ex(3, 1, "failure", 6), "pull_request"),
+			},
+			wantKey: Key{Workflow: testKey.Workflow, Name: testKey.Name, Event: "pull_request"},
+			want:    Stats{Commits: 1, Executions: 3},
 		},
 		{
 			name: "cancelled attempts are ignored",
@@ -226,8 +267,12 @@ func TestAnalyzeSingleKey(t *testing.T) {
 				t.Fatalf("Analyze() returned %d stats, want 1: %+v", len(got), got)
 			}
 			s := got[0]
-			if s.Key != testKey {
-				t.Errorf("Key = %+v, want %+v", s.Key, testKey)
+			wantKey := tt.wantKey
+			if wantKey == (Key{}) {
+				wantKey = testKey
+			}
+			if s.Key != wantKey {
+				t.Errorf("Key = %+v, want %+v", s.Key, wantKey)
 			}
 			if s.Commits != tt.want.Commits || s.FlakyCommits != tt.want.FlakyCommits ||
 				s.PassThenFail != tt.want.PassThenFail || s.Executions != tt.want.Executions ||
@@ -312,6 +357,18 @@ func TestAnalyzeDoesNotModifyInput(t *testing.T) {
 	for i := range in {
 		if in[i] != before[i] {
 			t.Fatalf("input changed at %d: %+v, was %+v", i, in[i], before[i])
+		}
+	}
+}
+
+func TestRunsRepeatInput(t *testing.T) {
+	for event, want := range map[string]bool{
+		"push": true, "merge_group": true,
+		"pull_request": false, "pull_request_target": false, "schedule": false,
+		"issue_comment": false, "workflow_dispatch": false, "dynamic": false, "": false,
+	} {
+		if got := RunsRepeatInput(event); got != want {
+			t.Errorf("RunsRepeatInput(%q) = %v, want %v", event, got, want)
 		}
 	}
 }

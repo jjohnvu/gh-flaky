@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/cli/go-gh/v2/pkg/repository"
 	"github.com/cli/go-gh/v2/pkg/term"
+	"github.com/rivo/uniseg"
+	xterm "golang.org/x/term"
 
 	"github.com/jjohnvu/gh-flaky/internal/flaky"
 	"github.com/jjohnvu/gh-flaky/internal/ghapi"
@@ -33,10 +36,10 @@ type deps struct {
 	newAPI      func(repository.Repository, ghapi.Options) (githubAPI, error)
 	cachePath   func() (string, error)
 	now         func() time.Time
-	// stdoutTTY and width describe stdout; stderrTTY decides whether
-	// progress is shown.
+	// stdoutTTY and width describe stdout. stderrTTY decides whether
+	// progress is shown, and stderrWidth is how much of a line it may take.
 	stdoutTTY, stderrTTY bool
-	width                int
+	width, stderrWidth   int
 }
 
 // systemDeps returns the real dependencies. Terminal detection follows gh:
@@ -47,9 +50,10 @@ func systemDeps(stdout, stderr io.Writer) deps {
 		newAPI: func(r repository.Repository, o ghapi.Options) (githubAPI, error) {
 			return ghapi.NewForRepo(r, o)
 		},
-		cachePath: store.DefaultPath,
-		now:       time.Now,
-		width:     80,
+		cachePath:   store.DefaultPath,
+		now:         time.Now,
+		width:       80,
+		stderrWidth: 80,
 	}
 	if stdout == os.Stdout {
 		t := term.FromEnv()
@@ -60,6 +64,11 @@ func systemDeps(stdout, stderr io.Writer) deps {
 	}
 	if f, ok := stderr.(*os.File); ok {
 		d.stderrTTY = term.IsTerminal(f)
+		// go-gh measures stdout only, which may be piped while stderr is
+		// not. golang.org/x/term is what go-gh measures with.
+		if w, _, err := xterm.GetSize(int(f.Fd())); err == nil && w > 0 {
+			d.stderrWidth = w
+		}
 	}
 	return d
 }
@@ -71,17 +80,27 @@ func run(ctx context.Context, opts Options, stdout, stderr io.Writer, d deps) er
 	since := until.Add(-time.Duration(opts.Days) * 24 * time.Hour)
 	name := opts.Repo.Owner + "/" + opts.Repo.Name
 
+	// synced counts the runs fetched so far, for the message on Ctrl-C,
+	// which can come at any step.
+	var synced ingest.Stats
+	fail := func(err error) error {
+		if ctx.Err() != nil {
+			return interrupted(synced.Fetched)
+		}
+		return explain(err, name)
+	}
+
 	path, err := d.cachePath()
 	if err != nil {
 		return err
 	}
 	st, err := store.Open(ctx, path)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	defer st.Close()
 
-	p := &progress{w: stderr, tty: d.stderrTTY, repo: name}
+	p := &progress{w: stderr, tty: d.stderrTTY, width: d.stderrWidth, repo: name}
 	client, err := d.newAPI(opts.Repo, ghapi.Options{OnWait: p.wait, OnWarning: p.warn})
 	if err != nil {
 		return err
@@ -91,34 +110,35 @@ func run(ctx context.Context, opts Options, stdout, stderr io.Writer, d deps) er
 	if opts.Workflow != "" {
 		wf, err := client.FindWorkflow(ctx, opts.Workflow)
 		if err != nil {
-			return explain(err, name)
+			return fail(err)
 		}
 		q.WorkflowID = wf.ID
 	}
 
 	repo := st.Repo(opts.Repo.Host, opts.Repo.Owner, opts.Repo.Name)
-	synced, err := ingest.Sync(ctx, client, repo, ingest.Options{
+	synced, err = ingest.Sync(ctx, client, repo, ingest.Options{
 		Query:      q,
 		Refresh:    opts.Refresh,
 		OnProgress: p.sync,
 	})
 	p.clear()
 	if err != nil {
-		if ctx.Err() != nil {
-			return fmt.Errorf("interrupted; the %s %s fetched so far %s cached, so running the same command again continues from there",
-				render.Count(synced.Fetched), plural(synced.Fetched, "run", "runs"), plural(synced.Fetched, "is", "are"))
-		}
-		return explain(err, name)
+		return fail(err)
 	}
 	p.done(synced)
 
+	// Expiry only keeps the cache small: a report is still right without
+	// it.
 	if _, err := st.Expire(ctx, until.Add(-maxDays*24*time.Hour)); err != nil {
-		return err
+		if ctx.Err() != nil {
+			return fail(err)
+		}
+		p.warn(err.Error())
 	}
 
 	execs, names, runs, err := load(ctx, repo, ingest.Window(q))
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	report := render.Report{
 		Host:          opts.Repo.Host,
@@ -136,6 +156,16 @@ func run(ctx context.Context, opts Options, stdout, stderr io.Writer, d deps) er
 	return render.Table(stdout, report, d.stdoutTTY, d.width)
 }
 
+// interrupted is the error for a run stopped by Ctrl-C after fetching the
+// jobs of fetched runs.
+func interrupted(fetched int) error {
+	if fetched == 0 {
+		return errors.New("interrupted")
+	}
+	return fmt.Errorf("interrupted; the %s %s fetched so far %s cached, so running the same command again continues from there",
+		render.Count(fetched), plural(fetched, "run", "runs"), plural(fetched, "is", "are"))
+}
+
 // explain adds what the user can do about errors GitHub reports for access.
 func explain(err error, repo string) error {
 	switch {
@@ -151,12 +181,6 @@ func explain(err error, repo string) error {
 // also returns the name of each workflow, by path, and the number of runs
 // analyzed.
 //
-// Runs of GitHub's dynamic workflows (event "dynamic") are left out. GitHub
-// runs a different task in each: one Dependabot update per ecosystem and
-// dependency, one Copilot task per request, all on the default branch's
-// commit. A failed update followed by a passing one for another dependency
-// would otherwise count as a flaky job.
-//
 // The key's workflow is the workflow file's path, not its name: names are
 // not unique within a repository, and a renamed workflow keeps its path. A
 // run without a path is keyed by its name. A path is shown by its runs'
@@ -169,9 +193,6 @@ func load(ctx context.Context, repo *store.Repo, w store.Window) ([]flaky.Execut
 		runs  int
 	)
 	err := repo.Load(ctx, w, func(r store.Run) error {
-		if r.Event == dynamicEvent {
-			return nil
-		}
 		runs++
 		workflow := r.WorkflowPath
 		if workflow == "" {
@@ -201,35 +222,42 @@ func load(ctx context.Context, repo *store.Repo, w store.Window) ([]flaky.Execut
 	return execs, names, runs, err
 }
 
-// dynamicEvent is the event of runs of GitHub's dynamic workflows.
-const dynamicEvent = "dynamic"
-
 // progress reports the sync on stderr. The progress line is shown only on
 // a terminal, where it is redrawn in place. Waits and warnings are always
 // shown, each on a line of its own: a wait of up to an hour with no output
 // would look like a hang, in a terminal or in a CI log.
+//
+// The line is redrawn with a carriage return and cleared with spaces rather
+// than escape sequences, which a Windows console shows as text unless they
+// are enabled for stderr. It is cut to the terminal's width, less one
+// column: a line that wraps cannot be redrawn with a carriage return.
 type progress struct {
-	w    io.Writer
-	tty  bool
-	repo string
-	// drawn is true while a progress line is on screen.
-	drawn bool
+	w     io.Writer
+	tty   bool
+	width int
+	repo  string
+	// drawn is the width of the progress line on screen, or zero.
+	drawn int
 }
 
 func (p *progress) sync(s ingest.Stats, covered float64) {
 	if !p.tty {
 		return
 	}
-	fmt.Fprintf(p.w, "\r\033[KSyncing %s: %d%% of the window, %s %s listed, %s fetched",
+	line := fmt.Sprintf("Syncing %s: %d%% of the window, %s %s listed, %s fetched",
 		p.repo, int(100*covered), render.Count(s.Listed), plural(s.Listed, "run", "runs"), render.Count(s.Fetched))
-	p.drawn = true
+	// The line never gets shorter, since the counts only grow, so drawing
+	// over it leaves nothing behind.
+	line = render.Clip(line, max(p.width, 20)-1)
+	fmt.Fprint(p.w, "\r"+line)
+	p.drawn = max(p.drawn, uniseg.StringWidth(line))
 }
 
 // clear erases the progress line, if one is drawn.
 func (p *progress) clear() {
-	if p.drawn {
-		fmt.Fprint(p.w, "\r\033[K")
-		p.drawn = false
+	if p.drawn > 0 {
+		fmt.Fprint(p.w, "\r"+strings.Repeat(" ", p.drawn)+"\r")
+		p.drawn = 0
 	}
 }
 
@@ -250,8 +278,11 @@ func (p *progress) done(s ingest.Stats) {
 	}
 	fmt.Fprintf(p.w, "Synced %s %s: %s fetched, %s from the cache",
 		render.Count(s.Listed), plural(s.Listed, "run", "runs"), render.Count(s.Fetched), render.Count(s.Unchanged))
+	if s.Missing > 0 {
+		fmt.Fprintf(p.w, ", %s no longer on GitHub", render.Count(s.Missing))
+	}
 	if s.Removed > 0 {
-		fmt.Fprintf(p.w, ", %s removed", render.Count(s.Removed))
+		fmt.Fprintf(p.w, ", %s removed from the cache", render.Count(s.Removed))
 	}
 	fmt.Fprintln(p.w)
 }

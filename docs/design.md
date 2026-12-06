@@ -88,17 +88,10 @@ attempt of one run.
 variants such as `test (ubuntu, 1.22)` have distinct names and are tracked
 separately. A matrix job with a static `name:` gives every leg the same
 name; those legs share a key, which is why a pass only cures a failure from
-another attempt (below). The event is part of the key on purpose: a pull request from a
-fork that fails for lack of secrets and then passes on `push` is not flaky.
+another attempt (below). The event is part of the key on purpose: a pull
+request from a fork that fails for lack of secrets and then passes on
+`push` is not flaky.
 Missing a few flakes is better than reporting false ones.
-
-**Dynamic workflows are left out.** GitHub's own automation, such as
-Dependabot updates and Copilot agent tasks, runs as dynamic workflows (event
-`dynamic`, path `dynamic/...`). Each run does a different task under the
-same workflow and job name on the default branch's commit: a failed update
-of one dependency followed by a passing update of another is not a retry. A
-live run against cli/cli reported exactly that as a flaky "Dependabot" job,
-so these runs are cached but not analyzed.
 
 **Group.** All executions of one key on one `head_sha`, across attempts and
 across runs, ordered by when each execution started. Ordering by run
@@ -118,13 +111,31 @@ back to their run's creation time.
 | not completed | ignored, and the run is not cached as final |
 
 **Flaky failure.** A failed execution followed later in its group by a
-passing one from a different attempt. A failure and a pass within the same
-attempt are two jobs that ran side by side, not a retry, so they are not a
-flake.
+pass that retried it:
 
-**Pass then fail.** A pass followed later by a failure from a different
-attempt on the same commit is also nondeterminism, but it wastes no time waiting for green. It is reported
-as its own count and does not change the flake rate.
+- **A re-run of the same run, for any event.** A re-run replays the run's
+  input: the same commit, pull request merge, comment or dispatch inputs.
+- **Another run, only for `push` and `merge_group`.** Only there is the
+  commit exactly what ran. A `pull_request` run tests a merge with the base
+  branch, which moves between runs. `issue_comment`, `issues`, `schedule`,
+  `workflow_dispatch`, `workflow_run` and similar events run on the default
+  branch's head with a different comment, issue, input or upstream run each
+  time: a triage job that fails on one issue and passes on the next is not
+  flaky, though both runs share a commit. GitHub's dynamic workflows
+  (Dependabot updates, Copilot tasks, event `dynamic`) do a different task in
+  each run for the same reason.
+
+A failure and a pass within the same attempt are two jobs that ran side by
+side, not a retry, so they are not a flake. The cost of this rule is missing
+flakes that someone cured by pushing again, or by closing and reopening a
+pull request, instead of re-running. An earlier version cured across runs
+for every event; a live run against cli/cli then reported its scheduled
+issue triage and Dependabot updates as flaky.
+
+**Pass then fail.** A pass followed later by a failure that it would have
+cured, had the order been reversed, is also nondeterminism, but it wastes
+no time waiting for green. It is reported as its own count and does not
+change the flake rate.
 
 ## Metrics per job
 
@@ -146,7 +157,8 @@ The report covers flaky jobs only, ranked by wasted time, then by flaky
 failures. A job is keyed by its workflow's file path, not its name: names
 are not unique within a repository, and a renamed workflow keeps its path.
 The table shows the workflow's name, or its path when two flaky jobs'
-workflows share a name.
+workflows share a name, or when the workflow was renamed within the window
+and its runs disagree on the name.
 
 | Output | When | Shape |
 |---|---|---|
@@ -158,12 +170,33 @@ JSON field names are an interface: fields may be added, not renamed or
 removed. The job ID in each failure is what GitHub's job logs endpoint
 takes, which is where log summaries would start.
 
-The table is drawn with the standard library. go-gh's `tableprinter` does
-the same job but would add two modules (lipgloss and reflow) for it.
+The table is drawn here rather than with go-gh's `tableprinter`, which does
+the same job but would add 14 modules (lipgloss, its terminal libraries and
+reflow among them). Widths are measured in terminal columns with
+`rivo/uniseg`, which go-gh's terminal package already compiles in, so a
+Chinese job name or an emoji does not push the columns out of line. A cell
+too wide for the terminal is cut between graphemes; job names are cut in
+the middle, since matrix legs such as `test (ubuntu, shard 1 of 4)` and
+`test (ubuntu, shard 2 of 4)` differ at the end.
+
+Job and workflow names come from workflow files that anyone can propose in
+a pull request, so every cell, and every piped field, has its control
+characters and bidirectional overrides replaced with spaces. Otherwise a
+carriage return in a job name could overwrite its own row with made-up
+values, and a newline could add a row. go-gh already turns escape
+sequences in API responses into `^[`.
+
+The flake rate shows `<0.1%` or `>99.9%` rather than rounding to `0.0%` or
+`100.0%` when it is neither. Piped rows and JSON print it in full.
+
+The exit code is 0 whether or not flaky jobs are found: finding flakes is
+the report working, not failing. A CI gate can test the JSON instead.
 
 An interrupted run (Ctrl-C) stops at once and says how many runs it saved;
 running the same command again continues from there. A second Ctrl-C ends
-the process immediately.
+the process immediately. If removing runs older than 400 days from the
+cache fails, the report is still printed, after a warning: the cache is
+only larger than it needs to be.
 
 ## Cache
 
@@ -301,15 +334,19 @@ and 1,500 job requests.
 - A `next` link that points back to a page already fetched is an error, not
   an endless loop.
 - Progress goes to stderr, as one line redrawn in place, only when stderr
-  is a terminal. Waits and warnings go to stderr always, each on its own
-  line: an hour's wait with no output would look like a hang in a CI log
-  too.
+  is a terminal. It is cut to the terminal's width less one column, since a
+  line that wraps cannot be redrawn with a carriage return, and it is
+  redrawn and cleared with carriage returns and spaces rather than escape
+  sequences, which a Windows console shows as text unless they are enabled.
+  Waits and warnings go to stderr always, each on its own line: an hour's
+  wait with no output would look like a hang in a CI log too.
 
 ## Dependencies
 
 | Module | Why |
 |---|---|
 | `github.com/cli/go-gh/v2` | authentication, host resolution, repository detection and terminal detection that match `gh` itself |
+| `github.com/rivo/uniseg`, `golang.org/x/term` | terminal column widths and stderr's width. Both were already compiled in through go-gh, so using them directly adds no code to the binary. |
 | `modernc.org/sqlite` | SQLite without cgo; releases are built with `CGO_ENABLED=0` for every platform. It is SQLite translated to Go, so it is slower than the C library, which does not matter at a few thousand rows per sync, and it adds about 5 MB to a release binary (2.8 MB to 8.0 MB, built with `-trimpath -ldflags="-s -w"` as `gh-extension-precompile` does). |
 
 Flag parsing uses the standard `flag` package: there is one command, so a
@@ -340,12 +377,18 @@ standard `testing` package.
   requests; a sync that fails partway resumes with the runs it had not
   saved.
 - `render`: golden files for the terminal table, a narrow terminal, the
-  piped rows and JSON (`go test ./internal/render -update` rewrites them).
+  piped rows and JSON (`go test ./internal/render -update` rewrites them),
+  and tests for wide characters, control characters in names, the rate at
+  its extremes and workflow labels that would clash.
 - `cli`: end-to-end runs of the command against a fake GitHub API holding
   a month of a small repository, with a real cache in a temporary
-  directory: golden table and JSON output, a second run that makes no jobs
-  requests, `--refresh`, `--workflow`, `--days`, an interrupted run that
-  resumes, progress on a terminal, access errors and expiry.
+  directory: golden table and JSON output (`go test ./internal/cli
+  -update`), a second run that makes no jobs requests, `--refresh`,
+  `--workflow`, `--days`, an Enterprise Server host, Ctrl-C during the sync
+  and before it, access errors, expiry and a failed expiry. Progress tests
+  replay stderr through a small model of a terminal, which applies carriage
+  returns, and check what is left on screen: the final summary, with no
+  progress line, wait or warning run together.
 
 No test touches the network. `record.sh`, which re-records the fixtures, is
 run by hand.

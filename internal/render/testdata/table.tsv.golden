@@ -1,2 +1,2 @@
-test (ubuntu-latest, node 22, shard 3 of 4)	.github/workflows/test.yml	pull_request	3	1071	0.0028	3	5355	1
-lint	.github/workflows/lint.yml	push	1	40	0.0250	1	95	0
+test (ubuntu-latest, node 22, shard 3 of 4)	.github/workflows/test.yml	pull_request	3	1071	0.0028011204481792717	3	5355	1
+lint	.github/workflows/lint.yml	push	1	40	0.025	1	95	0

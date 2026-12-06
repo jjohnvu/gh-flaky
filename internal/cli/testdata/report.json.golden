@@ -35,7 +35,7 @@
       "job": "lint",
       "workflow": "Lint",
       "workflow_path": ".github/workflows/lint.yml",
-      "event": "pull_request",
+      "event": "push",
       "commits": 1,
       "flaky_commits": 1,
       "flake_rate": 1,
