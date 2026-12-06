@@ -464,7 +464,7 @@ func TestFindWorkflowRecorded(t *testing.T) {
 		{arg: ".github/workflows/test-shared.yml", wantID: 195165314},
 		// Two workflows in nodejs/node share this name.
 		{arg: "Cross build Perfetto tools", wantErr: `matches 2 workflows`},
-		{arg: "nope", wantErr: `no workflow named "nope" in nodejs/node`},
+		{arg: "nope", wantErr: `no workflow matches "nope" in nodejs/node`},
 	}
 	for _, tt := range tests {
 		got, err := c.FindWorkflow(context.Background(), tt.arg)
@@ -472,7 +472,7 @@ func TestFindWorkflowRecorded(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Errorf("FindWorkflow(%q) error = %v, want it to contain %q", tt.arg, err, tt.wantErr)
 			}
-			if strings.Contains(tt.wantErr, "matches") && !strings.HasSuffix(err.Error(), "; use the file name instead") {
+			if strings.HasPrefix(tt.wantErr, "matches") && !strings.HasSuffix(err.Error(), "; use the file name instead") {
 				t.Errorf("FindWorkflow(%q) error = %v, want a hint to use the file name", tt.arg, err)
 			}
 			continue
@@ -507,6 +507,10 @@ func TestFindWorkflowPrefersPathThenFileName(t *testing.T) {
 		{arg: "ci", wantID: 2},
 		{arg: "DEPLOY", wantID: 3},
 		{arg: "deploy (NESTED)", wantID: 4},
+		// A file name ignoring case wins over another workflow's name: CI.YML
+		// is ci.yml, not the workflow named "ci.yml".
+		{arg: "CI.YML", wantID: 2},
+		{arg: "DEPLOY.YML", wantErr: "matches 2 workflows (.github/workflows/deploy.yml, other/deploy.yml); use the full path instead"},
 	}
 	for _, tt := range tests {
 		got, err := c.FindWorkflow(context.Background(), tt.arg)
@@ -546,7 +550,7 @@ func TestFindWorkflowByIDAndIgnoringCase(t *testing.T) {
 		{arg: "13", wantID: 14},
 		{arg: "14", wantID: 14},
 		{arg: "lint", wantID: 13},
-		{arg: "013", wantErr: `no workflow named "013"`},
+		{arg: "013", wantErr: `no workflow matches "013"`},
 	}
 	for _, tt := range tests {
 		got, err := c.FindWorkflow(context.Background(), tt.arg)

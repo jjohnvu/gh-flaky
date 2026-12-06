@@ -105,7 +105,7 @@ func (f *fakeAPI) FindWorkflow(ctx context.Context, arg string) (ghapi.Workflow,
 			return w, nil
 		}
 	}
-	return ghapi.Workflow{}, fmt.Errorf("no workflow named %q", arg)
+	return ghapi.Workflow{}, fmt.Errorf("no workflow matches %q", arg)
 }
 
 // testDeps returns dependencies around api with a cache in a temporary
@@ -322,7 +322,7 @@ func TestWorkflowFlag(t *testing.T) {
 	}
 
 	res = invoke(t, context.Background(), d, "--workflow", "nope.yml")
-	if res.code != ExitError || res.stderr != "gh flaky: no workflow named \"nope.yml\"\n" {
+	if res.code != ExitError || res.stderr != "gh flaky: no workflow matches \"nope.yml\"\n" {
 		t.Errorf("exit %d, stderr %q", res.code, res.stderr)
 	}
 }

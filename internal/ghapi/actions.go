@@ -280,9 +280,10 @@ func serverError(err error) bool {
 
 // FindWorkflow returns the workflow that arg names, such as
 // ".github/workflows/ci.yml", "ci.yml", "CI" or its ID, "195165314". Kinds
-// of match are tried in that order, then the name ignoring case, so "ci"
-// finds "CI" when no workflow is named "ci". It is an error if nothing
-// matches or the first kind that matches is ambiguous.
+// of match are tried in that order, then the file name and the name
+// ignoring case, so "CI.YML" finds ci.yml and "ci" finds "CI" when nothing
+// matches exactly. It is an error if nothing matches or the first kind that
+// matches is ambiguous.
 func (c *Client) FindWorkflow(ctx context.Context, arg string) (Workflow, error) {
 	type page struct {
 		Workflows []Workflow `json:"workflows"`
@@ -304,6 +305,7 @@ func (c *Client) FindWorkflow(ctx context.Context, arg string) (Workflow, error)
 		{func(w Workflow) bool { return w.Path != "" && path.Base(w.Path) == arg }, "use the full path instead"},
 		{func(w Workflow) bool { return w.Name == arg }, "use the file name instead"},
 		{func(w Workflow) bool { return strconv.FormatInt(w.ID, 10) == arg }, ""},
+		{func(w Workflow) bool { return w.Path != "" && strings.EqualFold(path.Base(w.Path), arg) }, "use the full path instead"},
 		{func(w Workflow) bool { return strings.EqualFold(w.Name, arg) }, "use the file name instead"},
 	}
 	for _, kind := range kinds {
@@ -331,6 +333,6 @@ func (c *Client) FindWorkflow(ctx context.Context, arg string) (Workflow, error)
 		names = append(names, w.Name)
 	}
 	slices.Sort(names)
-	return Workflow{}, fmt.Errorf("no workflow named %q in %s/%s; workflows: %s",
+	return Workflow{}, fmt.Errorf("no workflow matches %q in %s/%s; workflows: %s",
 		arg, c.repo.Owner, c.repo.Name, strings.Join(slices.Compact(names), ", "))
 }

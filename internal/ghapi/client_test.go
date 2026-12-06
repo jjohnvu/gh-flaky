@@ -197,12 +197,13 @@ func TestRetries(t *testing.T) {
 			clockAhead: 30 * time.Second,
 			steps: []step{
 				{status: http.StatusTooManyRequests, headers: map[string]string{
-					"Retry-After": t0.Add(90 * time.Second).Format(http.TimeFormat),
+					"Retry-After": t0.Add(150 * time.Second).Format(http.TimeFormat),
 					"Date":        "",
 				}, body: `{"message":"slow down"}`},
 				ok,
 			},
-			wantSleeps: []time.Duration{60 * time.Second},
+			// Not 60s, the wait without a hint.
+			wantSleeps: []time.Duration{2 * time.Minute},
 		},
 		{
 			name: "Retry-After date in the past still pauses",
