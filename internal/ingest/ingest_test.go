@@ -29,11 +29,14 @@ type fakeAPI struct {
 	jobErr map[int64]error
 	// listErr is returned after the last page.
 	listErr error
+	// incomplete reports the listing as incomplete, as ghapi does when
+	// it could not list every run.
+	incomplete bool
 
 	jobCalls []int64
 }
 
-func (f *fakeAPI) ListRuns(ctx context.Context, q ghapi.RunsQuery, visit func(ghapi.RunsPage) error) error {
+func (f *fakeAPI) ListRuns(ctx context.Context, q ghapi.RunsQuery, visit func(ghapi.RunsPage) error) (bool, error) {
 	var match []ghapi.Run
 	for _, r := range f.runs {
 		if r.CreatedAt.Before(q.Since) || r.CreatedAt.After(q.Until) {
@@ -48,15 +51,18 @@ func (f *fakeAPI) ListRuns(ctx context.Context, q ghapi.RunsQuery, visit func(gh
 	size := cmpOr(f.pageSize, 100)
 	for start := 0; start < len(match); start += size {
 		if err := ctx.Err(); err != nil {
-			return err
+			return false, err
 		}
 		page := match[start:min(start+size, len(match))]
 		err := visit(ghapi.RunsPage{Runs: page, Since: q.Since, Until: q.Until, Reached: page[len(page)-1].CreatedAt})
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
-	return f.listErr
+	if f.listErr != nil {
+		return false, f.listErr
+	}
+	return !f.incomplete, nil
 }
 
 func (f *fakeAPI) ListJobs(ctx context.Context, runID int64) ([]ghapi.Job, error) {
@@ -378,17 +384,65 @@ func TestPruneStaysInsideTheQuery(t *testing.T) {
 	all := ghapi.RunsQuery{Since: t0.Add(-2 * time.Hour), Until: day.Until}
 	sync(t, api, repo, Options{Query: all})
 
-	// Every run disappears, but the sync covers only workflow 7 from t0:
-	// runs 2 and 3. Run 1 is another workflow and run 4 is earlier.
-	api.runs = nil
+	// Every run disappears and a new one, run 5, is listed. The sync
+	// covers only workflow 7 from t0: runs 2 and 3. Run 1 is another
+	// workflow and run 4 is earlier.
+	api.runs = []ghapi.Run{run(5, 5*time.Minute)}
 	q := day
 	q.WorkflowID = 7
 	st := sync(t, api, repo, Options{Query: q})
 	if st.Removed != 2 {
 		t.Errorf("Removed = %d, want 2", st.Removed)
 	}
-	if got, want := cachedIDs(t, repo, all), []int64{1, 4}; !reflect.DeepEqual(got, want) {
+	if got, want := cachedIDs(t, repo, all), []int64{5, 1, 4}; !reflect.DeepEqual(got, want) {
 		t.Errorf("cached runs %v, want %v", got, want)
+	}
+}
+
+func TestIncompleteListingKeepsUnlistedRuns(t *testing.T) {
+	api := newFake(3)
+	repo := newRepo(t)
+	sync(t, api, repo, Options{Query: day})
+
+	// GitHub could not list every run, as when more than 1,000 share a
+	// second, so run 1's absence proves nothing.
+	api.runs = api.runs[1:]
+	api.incomplete = true
+	st := sync(t, api, repo, Options{Query: day})
+	if want := (Stats{Listed: 2, Unchanged: 2, Unverified: 1}); st != want {
+		t.Errorf("Stats = %+v, want %+v", st, want)
+	}
+	if got, want := cachedIDs(t, repo, day), []int64{3, 2, 1}; !reflect.DeepEqual(got, want) {
+		t.Errorf("cached runs %v, want %v", got, want)
+	}
+
+	// The next complete listing removes it.
+	api.incomplete = false
+	st = sync(t, api, repo, Options{Query: day})
+	if want := (Stats{Listed: 2, Unchanged: 2, Removed: 1}); st != want {
+		t.Errorf("Stats = %+v, want %+v", st, want)
+	}
+}
+
+func TestEmptyListingKeepsTheWindow(t *testing.T) {
+	api := newFake(3)
+	repo := newRepo(t)
+	sync(t, api, repo, Options{Query: day})
+
+	// GitHub lists no runs at all for a window the cache holds runs in.
+	api.runs = nil
+	st := sync(t, api, repo, Options{Query: day})
+	if want := (Stats{Unverified: 3}); st != want {
+		t.Errorf("Stats = %+v, want %+v", st, want)
+	}
+	if got := cachedIDs(t, repo, day); len(got) != 3 {
+		t.Errorf("cached runs %v, want all 3 kept", got)
+	}
+
+	// An empty window with nothing cached has nothing to report.
+	empty := ghapi.RunsQuery{Since: t0.Add(-48 * time.Hour), Until: t0.Add(-24 * time.Hour)}
+	if st := sync(t, api, repo, Options{Query: empty}); st != (Stats{}) {
+		t.Errorf("Stats of an empty window = %+v, want zero", st)
 	}
 }
 
@@ -546,5 +600,20 @@ func TestPruneErrorStopsTheSync(t *testing.T) {
 	api.runs = api.runs[1:]
 	if _, err := Sync(context.Background(), api, repo, Options{Query: day}); err == nil || !strings.Contains(err.Error(), "deleting refused") {
 		t.Errorf("Sync error = %v, want the cache's error", err)
+	}
+}
+
+func TestUnverifiedCountErrorStopsTheSync(t *testing.T) {
+	api := newFake(2)
+	repo := newRepo(t)
+	sync(t, api, repo, Options{Query: day})
+
+	// An empty listing leads to counting the cached runs, which fails once
+	// the sync is cancelled.
+	api.runs = nil
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := Sync(ctx, api, repo, Options{Query: day}); !errors.Is(err, context.Canceled) {
+		t.Errorf("Sync error = %v, want %v", err, context.Canceled)
 	}
 }

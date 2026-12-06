@@ -126,6 +126,10 @@ func run(ctx context.Context, opts Options, stdout, stderr io.Writer, d deps) er
 		return fail(err)
 	}
 	p.done(synced)
+	if n := synced.Unverified; n > 0 {
+		p.warn(fmt.Sprintf("kept %s cached %s that GitHub did not list, since its listing may be incomplete",
+			render.Count(n), plural(n, "run", "runs")))
+	}
 
 	// Expiry only keeps the cache small: a report is still right without
 	// it.

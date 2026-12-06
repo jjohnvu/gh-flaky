@@ -32,6 +32,8 @@ type fakeAPI struct {
 	jobs      map[int64][]ghapi.Job
 	workflows []ghapi.Workflow
 	listErr   error
+	// incomplete reports the listing as incomplete.
+	incomplete bool
 	// onJobs, if set, runs before each jobs request.
 	onJobs func(runID int64)
 	// gone lists the runs whose jobs are not found, as for a run deleted
@@ -49,10 +51,10 @@ type fakeAPI struct {
 	jobCalls []int64
 }
 
-func (f *fakeAPI) ListRuns(ctx context.Context, q ghapi.RunsQuery, visit func(ghapi.RunsPage) error) error {
+func (f *fakeAPI) ListRuns(ctx context.Context, q ghapi.RunsQuery, visit func(ghapi.RunsPage) error) (bool, error) {
 	f.queries = append(f.queries, q)
 	if f.listErr != nil {
-		return f.listErr
+		return false, f.listErr
 	}
 	var page []ghapi.Run
 	for _, r := range f.runs {
@@ -68,13 +70,13 @@ func (f *fakeAPI) ListRuns(ctx context.Context, q ghapi.RunsQuery, visit func(gh
 	if len(page) > 0 {
 		err := visit(ghapi.RunsPage{Runs: page, Since: q.Since, Until: q.Until, Reached: page[len(page)-1].CreatedAt})
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
 	if f.warn != "" {
 		f.opts.OnWarning(f.warn)
 	}
-	return nil
+	return !f.incomplete, nil
 }
 
 func (f *fakeAPI) ListJobs(ctx context.Context, runID int64) ([]ghapi.Job, error) {
@@ -467,6 +469,30 @@ func TestSyncedCountsRunsGoneFromGitHub(t *testing.T) {
 	res = invoke(t, context.Background(), d)
 	want := "Synced 4 runs: 0 fetched, 3 from the cache, 1 no longer on GitHub, 1 removed from the cache"
 	if got := screen(res.stderr); !slices.Equal(got, []string{want, ""}) {
+		t.Errorf("terminal shows %q, want %q", got, want)
+	}
+}
+
+func TestRunsNotListedAreKept(t *testing.T) {
+	t.Setenv("GH_HOST", "github.com")
+	api := scenario()
+	d := testDeps(t, api)
+	invoke(t, context.Background(), d)
+
+	// The listing is incomplete and lacks run 104, which may still exist.
+	api.runs = slices.DeleteFunc(api.runs, func(r ghapi.Run) bool { return r.ID == 104 })
+	api.incomplete = true
+	res := invoke(t, context.Background(), d)
+	want := "warning: kept 1 cached run that GitHub did not list, since its listing may be incomplete\n"
+	if res.code != ExitOK || res.stderr != want {
+		t.Errorf("exit %d, stderr %q, want %q", res.code, res.stderr, want)
+	}
+
+	// On a terminal, the warning follows the summary of the sync.
+	d.stderrTTY = true
+	res = invoke(t, context.Background(), d)
+	got := screen(res.stderr)
+	if want := []string{"Synced 4 runs: 0 fetched, 4 from the cache", strings.TrimSuffix(want, "\n"), ""}; !slices.Equal(got, want) {
 		t.Errorf("terminal shows %q, want %q", got, want)
 	}
 }

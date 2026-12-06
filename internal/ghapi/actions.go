@@ -94,18 +94,23 @@ func (p RunsPage) Progress() float64 {
 // progress as pages arrive. An error from visit stops the listing and is
 // returned as is. Each run is passed once.
 //
+// complete is false when GitHub holds runs in the window that could not be
+// listed, which happens when more than 1,000 runs were created in one
+// second. A caller that removes cached runs GitHub did not list must not do
+// so after an incomplete listing.
+//
 // GitHub returns at most 1,000 runs for a query filtered by creation time.
 // ListRuns pages through a query until it stops, then asks again for the
 // runs created at or before the oldest one it has seen, until a query
 // returns everything left. Runs created while it lists, which push older
 // runs further down, are therefore not lost.
-func (c *Client) ListRuns(ctx context.Context, q RunsQuery, visit func(RunsPage) error) error {
+func (c *Client) ListRuns(ctx context.Context, q RunsQuery, visit func(RunsPage) error) (complete bool, err error) {
 	if q.Since.IsZero() || q.Until.IsZero() {
-		return errors.New("listing runs needs both a start and an end time")
+		return false, errors.New("listing runs needs both a start and an end time")
 	}
 	since, until := q.Since.UTC().Truncate(time.Second), q.Until.UTC().Truncate(time.Second)
 	if until.Before(since) {
-		return fmt.Errorf("invalid window: end %s is before start %s",
+		return false, fmt.Errorf("invalid window: end %s is before start %s",
 			until.Format(time.RFC3339), since.Format(time.RFC3339))
 	}
 	base := c.repoPath("actions/runs")
@@ -133,10 +138,14 @@ func (c *Client) ListRuns(ctx context.Context, q RunsQuery, visit func(RunsPage)
 		return visit(RunsPage{Runs: fresh, Since: since, Until: until, Reached: reached})
 	}
 
+	complete = true
 	for cursor := until; !cursor.Before(since); {
 		res, err := c.listRunsOnce(ctx, base, since, cursor, emit)
-		if err != nil || !res.more {
-			return err
+		if err != nil {
+			return false, err
+		}
+		if !res.more {
+			return complete, nil
 		}
 		if res.oldest.Before(cursor) {
 			// Ask again from the oldest second seen: it may hold runs that
@@ -149,9 +158,10 @@ func (c *Client) ListRuns(ctx context.Context, q RunsQuery, visit func(RunsPage)
 		// listed; move on to older runs.
 		c.onWarning(fmt.Sprintf("more than %d runs were created at %s; only the newest %d could be listed",
 			c.runCap, cursor.Format(time.RFC3339), res.listed))
+		complete = false
 		cursor = cursor.Add(-time.Second)
 	}
-	return nil
+	return complete, nil
 }
 
 // runsQueryResult summarizes one query of the run list.

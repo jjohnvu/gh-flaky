@@ -31,15 +31,15 @@ func TestListRunsDecodesRecordedRuns(t *testing.T) {
 
 	since := time.Date(2026, 12, 3, 16, 0, 0, 0, time.UTC)
 	until := time.Date(2026, 12, 3, 16, 30, 0, 0, time.UTC)
-	runs, pages, err := collectRuns(context.Background(), c, RunsQuery{WorkflowID: 195165314, Since: since, Until: until})
+	runs, pages, complete, err := collectRuns(context.Background(), c, RunsQuery{WorkflowID: 195165314, Since: since, Until: until})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if gotAuth != "token "+testToken {
 		t.Errorf("Authorization = %q, want the gh token", gotAuth)
 	}
-	if len(runs) != 7 || len(pages) != 1 {
-		t.Fatalf("got %d runs in %d pages, want 7 in 1", len(runs), len(pages))
+	if len(runs) != 7 || len(pages) != 1 || !complete {
+		t.Fatalf("got %d runs in %d pages, complete = %v; want 7 in 1, complete", len(runs), len(pages), complete)
 	}
 	p := pages[0]
 	if !p.Since.Equal(since) || !p.Until.Equal(until) || !p.Reached.Equal(runs[len(runs)-1].CreatedAt) {
@@ -88,7 +88,7 @@ func TestListRunsQueriesUTCWholeSeconds(t *testing.T) {
 	}), Options{})
 
 	plus2 := time.FixedZone("UTC+2", 2*60*60)
-	_, pages, err := collectRuns(context.Background(), c, RunsQuery{
+	_, pages, _, err := collectRuns(context.Background(), c, RunsQuery{
 		Since: time.Date(2026, 12, 3, 12, 0, 0, 750_000_000, plus2),
 		Until: time.Date(2026, 12, 3, 12, 30, 0, 250_000_000, plus2),
 	})
@@ -109,7 +109,7 @@ func TestListRunsValidatesWindow(t *testing.T) {
 		{Until: t0},
 		{Since: t0, Until: t0.Add(-time.Second)},
 	} {
-		if err := c.ListRuns(context.Background(), q, noop); err == nil {
+		if _, err := c.ListRuns(context.Background(), q, noop); err == nil {
 			t.Errorf("ListRuns(%+v) succeeded, want an error", q)
 		}
 	}
@@ -664,13 +664,13 @@ func TestListRunsBeyondTheCap(t *testing.T) {
 	var warnings []string
 	c := newTestClient(t, sim, Options{OnWarning: func(m string) { warnings = append(warnings, m) }})
 
-	runs, pages, err := collectRuns(context.Background(), c, RunsQuery{Since: since, Until: t0})
+	runs, pages, complete, err := collectRuns(context.Background(), c, RunsQuery{Since: since, Until: t0})
 	if err != nil {
 		t.Fatal(err)
 	}
 	sim.wantRuns(t, runs, sim.allIDs())
-	if len(warnings) != 0 {
-		t.Errorf("unexpected warnings: %v", warnings)
+	if len(warnings) != 0 || !complete {
+		t.Errorf("complete = %v with warnings %v; want a complete listing and none", complete, warnings)
 	}
 	// 25 pages hold 2,500 runs. Each query that hits the cap costs an empty
 	// page past it, and each new query re-reads the oldest second seen,
@@ -699,11 +699,14 @@ func TestListRunsWithManyQueries(t *testing.T) {
 	c := newTestClient(t, sim, Options{})
 	c.runCap = sim.cap
 
-	runs, _, err := collectRuns(context.Background(), c, RunsQuery{Since: t0, Until: t0.Add(99 * time.Second)})
+	runs, _, complete, err := collectRuns(context.Background(), c, RunsQuery{Since: t0, Until: t0.Add(99 * time.Second)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	sim.wantRuns(t, runs, sim.allIDs())
+	if !complete {
+		t.Error("listing reported incomplete, want complete")
+	}
 }
 
 func TestListRunsKeepsRunsPushedDownByNewOnes(t *testing.T) {
@@ -725,7 +728,7 @@ func TestListRunsKeepsRunsPushedDownByNewOnes(t *testing.T) {
 	}
 	c := newTestClient(t, sim, Options{})
 
-	runs, _, err := collectRuns(context.Background(), c, RunsQuery{Since: t0, Until: t0.Add(2 * time.Hour)})
+	runs, _, complete, err := collectRuns(context.Background(), c, RunsQuery{Since: t0, Until: t0.Add(2 * time.Hour)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -737,6 +740,9 @@ func TestListRunsKeepsRunsPushedDownByNewOnes(t *testing.T) {
 		if !got[id] {
 			t.Fatalf("run %d was lost", id)
 		}
+	}
+	if !complete {
+		t.Error("listing reported incomplete, want complete")
 	}
 }
 
@@ -752,7 +758,7 @@ func TestListRunsWarnsWhenOneSecondHoldsTooMany(t *testing.T) {
 	var warnings []string
 	c := newTestClient(t, sim, Options{OnWarning: func(m string) { warnings = append(warnings, m) }})
 
-	runs, _, err := collectRuns(context.Background(), c, RunsQuery{Since: t0.Add(-time.Hour), Until: t0})
+	runs, _, complete, err := collectRuns(context.Background(), c, RunsQuery{Since: t0.Add(-time.Hour), Until: t0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -771,6 +777,9 @@ func TestListRunsWarnsWhenOneSecondHoldsTooMany(t *testing.T) {
 	if len(warnings) != 1 || !strings.Contains(warnings[0], "more than 1000 runs were created at 2026-12-03T12:00:00Z; only the newest 1000") {
 		t.Errorf("warnings = %q, want one about the crowded second", warnings)
 	}
+	if complete {
+		t.Error("listing reported complete, but the crowded second was cut short")
+	}
 }
 
 func TestListRunsExactlyTheCapInOneQuery(t *testing.T) {
@@ -781,12 +790,13 @@ func TestListRunsExactlyTheCapInOneQuery(t *testing.T) {
 	var warnings []string
 	c := newTestClient(t, sim, Options{OnWarning: func(m string) { warnings = append(warnings, m) }})
 
-	runs, _, err := collectRuns(context.Background(), c, RunsQuery{Since: t0, Until: t0})
+	runs, _, complete, err := collectRuns(context.Background(), c, RunsQuery{Since: t0, Until: t0})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(runs) != 1000 || sim.queries != 1 || len(warnings) != 0 {
-		t.Errorf("got %d runs in %d queries with warnings %q; want 1000 in 1 and none", len(runs), sim.queries, warnings)
+	if len(runs) != 1000 || sim.queries != 1 || len(warnings) != 0 || !complete {
+		t.Errorf("got %d runs in %d queries with warnings %q, complete = %v; want 1000 in 1, none and complete",
+			len(runs), sim.queries, warnings, complete)
 	}
 }
 
@@ -799,7 +809,7 @@ func TestListRunsStopsOnVisitError(t *testing.T) {
 
 	stop := errors.New("disk full")
 	pages := 0
-	err := c.ListRuns(context.Background(), RunsQuery{Since: t0, Until: t0.Add(time.Hour)}, func(RunsPage) error {
+	_, err := c.ListRuns(context.Background(), RunsQuery{Since: t0, Until: t0.Add(time.Hour)}, func(RunsPage) error {
 		pages++
 		return stop
 	})
@@ -821,7 +831,7 @@ func TestListRunsStopsWhenCancelledBetweenPages(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	err := c.ListRuns(ctx, RunsQuery{Since: t0, Until: t0.Add(time.Hour)}, func(RunsPage) error {
+	_, err := c.ListRuns(ctx, RunsQuery{Since: t0, Until: t0.Add(time.Hour)}, func(RunsPage) error {
 		cancel()
 		return nil
 	})

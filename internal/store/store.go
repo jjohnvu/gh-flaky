@@ -413,22 +413,8 @@ func (r *Repo) windowClause(w Window, prefix string) (string, []any) {
 func (r *Repo) Prune(ctx context.Context, w Window, keep map[int64]bool) (int, error) {
 	var gone []int64
 	err := r.s.inTx(ctx, func(tx *sql.Tx) error {
-		clause, args := r.windowClause(w, "")
-		rows, err := tx.QueryContext(ctx, "SELECT run_id FROM runs WHERE "+clause, args...)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var id int64
-			if err := rows.Scan(&id); err != nil {
-				rows.Close()
-				return err
-			}
-			if !keep[id] {
-				gone = append(gone, id)
-			}
-		}
-		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		var err error
+		if gone, err = r.unlisted(ctx, tx, w, keep); err != nil {
 			return err
 		}
 		for _, id := range gone {
@@ -445,6 +431,42 @@ func (r *Repo) Prune(ctx context.Context, w Window, keep map[int64]bool) (int, e
 		return 0, fmt.Errorf("removing deleted runs from the cache: %w", err)
 	}
 	return len(gone), nil
+}
+
+// Unlisted returns how many runs in w keep does not hold: the number Prune
+// would delete, without deleting them.
+func (r *Repo) Unlisted(ctx context.Context, w Window, keep map[int64]bool) (int, error) {
+	ids, err := r.unlisted(ctx, r.s.db, w, keep)
+	if err != nil {
+		return 0, fmt.Errorf("reading the cache: %w", err)
+	}
+	return len(ids), nil
+}
+
+// querier is what *sql.DB and *sql.Tx share for reading.
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// unlisted returns the IDs of the runs in w that keep does not hold.
+func (r *Repo) unlisted(ctx context.Context, q querier, w Window, keep map[int64]bool) ([]int64, error) {
+	clause, args := r.windowClause(w, "")
+	rows, err := q.QueryContext(ctx, "SELECT run_id FROM runs WHERE "+clause, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		if !keep[id] {
+			ids = append(ids, id)
+		}
+	}
+	return ids, errors.Join(rows.Err(), rows.Close())
 }
 
 // Load passes each cached run in w to visit, with its jobs, newest run
