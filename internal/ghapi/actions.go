@@ -94,10 +94,13 @@ func (p RunsPage) Progress() float64 {
 // progress as pages arrive. An error from visit stops the listing and is
 // returned as is. Each run is passed once.
 //
-// complete is false when GitHub holds runs in the window that could not be
-// listed, which happens when more than 1,000 runs were created in one
-// second. A caller that removes cached runs GitHub did not list must not do
-// so after an incomplete listing.
+// complete is false when GitHub may hold runs in the window that were not
+// listed: when more than 1,000 runs were created in one second, when a
+// query's run count drops while it is paged, as a deletion that shifts a
+// run onto a page already read makes it, and when GitHub's answers
+// contradict each other. A caller that removes cached runs GitHub did not
+// list must not do so after an incomplete listing. Runs deleted while
+// paging are caught only while GitHub's count is below its 2,500 cap.
 //
 // GitHub returns at most 1,000 runs for a query filtered by creation time.
 // ListRuns pages through a query until it stops, then asks again for the
@@ -139,10 +142,16 @@ func (c *Client) ListRuns(ctx context.Context, q RunsQuery, visit func(RunsPage)
 	}
 
 	complete = true
+	// requery is set when cursor is the oldest second a query returned, so
+	// the next query must return at least the runs seen in that second.
+	requery := false
 	for cursor := until; !cursor.Before(since); {
 		res, err := c.listRunsOnce(ctx, base, since, cursor, emit)
 		if err != nil {
 			return false, err
+		}
+		if res.shrank || (requery && res.listed == 0) {
+			complete = false
 		}
 		if !res.more {
 			return complete, nil
@@ -150,16 +159,19 @@ func (c *Client) ListRuns(ctx context.Context, q RunsQuery, visit func(RunsPage)
 		if res.oldest.Before(cursor) {
 			// Ask again from the oldest second seen: it may hold runs that
 			// did not fit, and seen drops the ones already passed.
-			cursor = res.oldest
+			cursor, requery = res.oldest, true
 			continue
 		}
-		// Every run returned was created in the same second, and there are
-		// more than one query can return. The rest of that second cannot be
-		// listed; move on to older runs.
-		c.onWarning(fmt.Sprintf("more than %d runs were created at %s; only the newest %d could be listed",
-			c.runCap, cursor.Format(time.RFC3339), res.listed))
+		// Every run returned was created in the same second, and GitHub
+		// counts more. When the query was capped, the rest of that second
+		// cannot be listed; otherwise the count and the runs disagree.
+		// Either way, move on to older runs.
+		if res.listed >= c.runCap {
+			c.onWarning(fmt.Sprintf("more than %d runs were created at %s; only the newest %d could be listed",
+				c.runCap, cursor.Format(time.RFC3339), res.listed))
+		}
 		complete = false
-		cursor = cursor.Add(-time.Second)
+		cursor, requery = cursor.Add(-time.Second), false
 	}
 	return complete, nil
 }
@@ -174,6 +186,8 @@ type runsQueryResult struct {
 	// more is true if GitHub holds runs in the window that the query did
 	// not return.
 	more bool
+	// shrank is true if a page counted fewer runs than an earlier one.
+	shrank bool
 }
 
 // listRunsOnce pages through the runs created in [since, until] and passes
@@ -195,7 +209,12 @@ func (c *Client) listRunsOnce(ctx context.Context, base string, since, until tim
 	err := getPages(ctx, c, base+"?"+params.Encode(), func(p page) (bool, error) {
 		// The count can grow while paging if runs are created meanwhile.
 		// The page after the cap comes back empty with a count of 0, so the
-		// largest count seen is the one that holds.
+		// largest count seen is the one that holds. A page of runs that
+		// counts fewer means runs were deleted, and a deletion moves a run
+		// onto a page already read.
+		if len(p.WorkflowRuns) > 0 && p.TotalCount < total {
+			res.shrank = true
+		}
 		total = max(total, p.TotalCount)
 		for _, r := range p.WorkflowRuns {
 			res.listed++

@@ -50,8 +50,9 @@ type Stats struct {
 	// no longer lists them.
 	Removed int
 	// Unverified is the number of cached runs in the window that GitHub did
-	// not list but that were kept, because the listing could not be
-	// trusted to hold every run: it was incomplete, or empty.
+	// not confirm but that were kept, because its answer could not be
+	// trusted to hold every run: the listing was incomplete, or it
+	// confirmed no run at all.
 	Unverified int
 }
 
@@ -69,10 +70,12 @@ func Window(q ghapi.RunsQuery) store.Window {
 // its cached jobs had not completed. After a complete listing, cached runs
 // in the window that GitHub no longer lists are removed.
 //
-// A listing that is incomplete, or that holds no runs at all, removes
+// A listing that is incomplete, or that confirms no run at all, removes
 // nothing: GitHub may hold runs it did not return, and an empty answer
-// would otherwise empty the window. Stats.Unverified counts the cached
-// runs kept that way.
+// would otherwise empty the window. A run is confirmed when it is listed
+// and its jobs are found, so a listing whose every jobs request returns
+// 404, as when access is lost partway, empties nothing either.
+// Stats.Unverified counts the cached runs kept that way.
 //
 // On error, the runs saved before it stay cached and Stats counts them.
 // Nothing is removed from the cache unless the listing completes.
@@ -136,7 +139,7 @@ func Sync(ctx context.Context, api API, repo *store.Repo, opts Options) (Stats, 
 
 	covered = 1
 	w := Window(opts.Query)
-	if !complete || st.Listed == 0 {
+	if !complete || len(keep) == 0 {
 		st.Unverified, err = repo.Unlisted(ctx, w, keep)
 	} else {
 		st.Removed, err = repo.Prune(ctx, w, keep)

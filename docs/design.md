@@ -63,7 +63,8 @@ Facts the design depends on, checked against live data:
   since runs arrive newest first; the capped count cannot measure it.
 - Deleting a run while the client pages past it shifts later pages and can
   skip one run. GitHub's retention deletes the oldest runs, which are on the
-  last pages, so this takes a manual deletion during a sync.
+  last pages, so this takes a manual deletion during a sync. A drop in the
+  run count between pages marks the listing incomplete; see "Deleted runs".
 - `run_started_at` on a run is when its **latest** attempt started, not the
   first. Timing comes from jobs instead.
 - Workflow names are not unique: nodejs/node has two workflows named "Cross
@@ -274,25 +275,38 @@ runs may be on pages not yet read.
 A jobs request that returns `404` removes nothing by itself. GitHub answers
 `404` both for a run deleted after it was listed and for a repository the
 token can no longer see. The run is counted as missing and left out of the
-listing, so a listing that completes removes it, and one that fails because
-access was lost leaves the cache as it was.
+listing, so a listing that completes removes it. When access was lost, the
+listing fails or every run's jobs return `404`, and both leave the cache as
+it was.
 
-Two other listings remove nothing, because a run's absence from them proves
-nothing:
+Other listings remove nothing either, because a run's absence from them
+proves nothing:
 
 - When more than 1,000 runs share one second, GitHub returns only the
-  newest 1,000 of them. The listing warns and reports itself incomplete, so
-  cached runs from that second are not removed.
-- When GitHub lists no runs at all for a window the cache holds runs in.
-  An empty answer that turns out to be wrong would otherwise empty the
+  newest 1,000 of them. The listing warns and reports itself incomplete.
+- When a query's run count drops between pages. A run deleted on a page
+  already read shifts a later run onto that page, so it is never returned.
+  The count stops at 2,500, so in a busier window this goes unseen; then
+  that run is removed, and the next sync fetches it again.
+- When a query after the first answers with nothing, though it covers a
+  second an earlier query returned runs from.
+- When the sync confirms no run at all: GitHub lists none for a window the
+  cache holds runs in, or every listed run's jobs return `404`, as they do
+  once access is lost. A wrong empty answer would otherwise empty the
   window.
 
-Either way gh-flaky warns that it kept cached runs GitHub did not list. The
-cost is that a window whose runs were all deleted keeps them in the cache,
-and in the report, until a later listing of the window finds at least one
-run or they pass the 400-day limit. Removing runs that still exist would be
-worse: the report would silently lose their failures until a sync fetched
-them again.
+In each case nothing in the window is removed, not only the runs that may
+have been missed, and gh-flaky warns that it kept cached runs GitHub did not
+return. A second with more than 1,000 runs therefore stops removal in every
+window that includes it, for as long as `--days` reaches back to it; such a
+second has not been seen in practice, and tracking the seconds a listing
+missed would widen `ghapi`'s interface for it.
+
+The cost is that deleted runs can stay: a window whose runs were all deleted
+keeps them until a later listing of it confirms a run. Until then they stay
+in the report while they are in its window, and in the cache until they
+pass the 400-day limit. Removing runs that still exist would be worse: the
+report would silently lose their failures until a sync fetched them again.
 
 Conditional requests with ETags would not help the listing as designed. A
 `304` is free, but the run list query names its window to the second, so the
@@ -400,7 +414,8 @@ standard `testing` package.
   calls it makes, so its tests use a fake that pages runs and counts jobs
   requests, with a real cache. A second sync with no changes makes no jobs
   requests; a sync that fails partway resumes with the runs it had not
-  saved; listings that fail, are incomplete or are empty remove nothing.
+  saved; listings that fail, are incomplete or confirm no run remove
+  nothing.
 - `render`: golden files for the terminal table, a narrow terminal, the
   piped rows and JSON (`go test ./internal/render -update` rewrites them),
   and tests for wide characters, control characters in names, the rate at

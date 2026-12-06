@@ -127,7 +127,7 @@ func run(ctx context.Context, opts Options, stdout, stderr io.Writer, d deps) er
 	}
 	p.done(synced)
 	if n := synced.Unverified; n > 0 {
-		p.warn(fmt.Sprintf("kept %s cached %s that GitHub did not list, since its listing may be incomplete",
+		p.warn(fmt.Sprintf("kept %s cached %s that GitHub did not return, since its answer may be incomplete",
 			render.Count(n), plural(n, "run", "runs")))
 	}
 
