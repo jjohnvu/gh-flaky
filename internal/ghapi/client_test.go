@@ -173,6 +173,62 @@ func TestRetries(t *testing.T) {
 			wantSleeps: []time.Duration{time.Hour},
 		},
 		{
+			name: "Retry-After as an HTTP date",
+			steps: []step{
+				{status: http.StatusTooManyRequests, headers: map[string]string{"Retry-After": t0.Add(90 * time.Second).Format(http.TimeFormat)}, body: `{"message":"slow down"}`},
+				ok,
+			},
+			wantSleeps: []time.Duration{90 * time.Second},
+		},
+		{
+			name:       "Retry-After date waits on GitHub's clock when the local one is ahead",
+			clockAhead: 25 * time.Minute,
+			steps: []step{
+				{status: http.StatusTooManyRequests, headers: map[string]string{
+					"Retry-After": t0.Add(90 * time.Second).Format(http.TimeFormat),
+					"Date":        t0.Format(http.TimeFormat),
+				}, body: `{"message":"slow down"}`},
+				ok,
+			},
+			wantSleeps: []time.Duration{90 * time.Second},
+		},
+		{
+			name:       "Retry-After date without a Date header waits on the local clock",
+			clockAhead: 30 * time.Second,
+			steps: []step{
+				{status: http.StatusTooManyRequests, headers: map[string]string{
+					"Retry-After": t0.Add(90 * time.Second).Format(http.TimeFormat),
+					"Date":        "",
+				}, body: `{"message":"slow down"}`},
+				ok,
+			},
+			wantSleeps: []time.Duration{60 * time.Second},
+		},
+		{
+			name: "Retry-After date in the past still pauses",
+			steps: []step{
+				{status: http.StatusTooManyRequests, headers: map[string]string{"Retry-After": t0.Add(-time.Minute).Format(http.TimeFormat)}, body: `{"message":"slow down"}`},
+				ok,
+			},
+			wantSleeps: []time.Duration{time.Second},
+		},
+		{
+			name: "Retry-After date far ahead waits an hour at most",
+			steps: []step{
+				{status: http.StatusTooManyRequests, headers: map[string]string{"Retry-After": t0.Add(5 * time.Hour).Format(http.TimeFormat)}, body: `{"message":"slow down"}`},
+				ok,
+			},
+			wantSleeps: []time.Duration{time.Hour},
+		},
+		{
+			name: "unreadable Retry-After is no hint",
+			steps: []step{
+				{status: http.StatusTooManyRequests, headers: map[string]string{"Retry-After": "soon"}, body: `{"message":"slow down"}`},
+				ok,
+			},
+			wantSleeps: []time.Duration{time.Minute},
+		},
+		{
 			name: "429 without a hint backs off from one minute",
 			steps: []step{
 				{status: http.StatusTooManyRequests, body: `{"message":"too many"}`},
