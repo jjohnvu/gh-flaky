@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -249,9 +250,10 @@ func serverError(err error) bool {
 }
 
 // FindWorkflow returns the workflow that arg names, such as
-// ".github/workflows/ci.yml", "ci.yml" or "CI". An exact path wins over a
-// file name, and a file name over a workflow name. It is an error if
-// nothing matches or the best kind of match is ambiguous.
+// ".github/workflows/ci.yml", "ci.yml", "CI" or its ID, "195165314". Kinds
+// of match are tried in that order, then the name ignoring case, so "ci"
+// finds "CI" when no workflow is named "ci". It is an error if nothing
+// matches or the first kind that matches is ambiguous.
 func (c *Client) FindWorkflow(ctx context.Context, arg string) (Workflow, error) {
 	type page struct {
 		Workflows []Workflow `json:"workflows"`
@@ -272,6 +274,8 @@ func (c *Client) FindWorkflow(ctx context.Context, arg string) (Workflow, error)
 		{func(w Workflow) bool { return w.Path != "" && w.Path == arg }, ""},
 		{func(w Workflow) bool { return w.Path != "" && path.Base(w.Path) == arg }, "use the full path instead"},
 		{func(w Workflow) bool { return w.Name == arg }, "use the file name instead"},
+		{func(w Workflow) bool { return strconv.FormatInt(w.ID, 10) == arg }, ""},
+		{func(w Workflow) bool { return strings.EqualFold(w.Name, arg) }, "use the file name instead"},
 	}
 	for _, kind := range kinds {
 		var matches []Workflow

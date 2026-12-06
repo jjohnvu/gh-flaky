@@ -78,7 +78,7 @@ Usage:
 Flags:
   -R, --repo [HOST/]OWNER/NAME   repository to analyze (default: current repository)
       --days N                   look back N days (default 30, max 400)
-      --workflow NAME            only analyze the workflow with this name, path or file name
+      --workflow NAME            only analyze the workflow with this name, path, file name or ID
       --json                     print the report as JSON
       --refresh                  ignore the local cache and fetch everything again
   -h, --help                     show this help

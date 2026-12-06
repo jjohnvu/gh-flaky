@@ -502,6 +502,51 @@ func TestFindWorkflowPrefersPathThenFileName(t *testing.T) {
 		{arg: "ci.yml", wantID: 2},
 		{arg: ".github/workflows/deploy.yml", wantID: 3},
 		{arg: "deploy.yml", wantErr: "matches 2 workflows (.github/workflows/deploy.yml, other/deploy.yml); use the full path instead"},
+		// The ID, and the name ignoring case when nothing matches exactly.
+		{arg: "3", wantID: 3},
+		{arg: "ci", wantID: 2},
+		{arg: "DEPLOY", wantID: 3},
+		{arg: "deploy (NESTED)", wantID: 4},
+	}
+	for _, tt := range tests {
+		got, err := c.FindWorkflow(context.Background(), tt.arg)
+		if tt.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("FindWorkflow(%q) error = %v, want it to contain %q", tt.arg, err, tt.wantErr)
+			}
+			continue
+		}
+		if err != nil || got.ID != tt.wantID {
+			t.Errorf("FindWorkflow(%q) = %d, %v; want %d", tt.arg, got.ID, err, tt.wantID)
+		}
+	}
+}
+
+func TestFindWorkflowByIDAndIgnoringCase(t *testing.T) {
+	c := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, `{"total_count":5,"workflows":[
+			{"id":10,"name":"Build","path":".github/workflows/a.yml"},
+			{"id":11,"name":"build","path":".github/workflows/b.yml"},
+			{"id":12,"name":"BUILD","path":".github/workflows/c.yml"},
+			{"id":13,"name":"Lint","path":".github/workflows/lint.yml"},
+			{"id":14,"name":"13","path":".github/workflows/d.yml"}
+		]}`)
+	}), Options{})
+
+	tests := []struct {
+		arg     string
+		wantID  int64
+		wantErr string
+	}{
+		// An exact name wins over the same name in another case.
+		{arg: "build", wantID: 11},
+		{arg: "Build", wantID: 10},
+		{arg: "bUILD", wantErr: "matches 3 workflows (.github/workflows/a.yml, .github/workflows/b.yml, .github/workflows/c.yml); use the file name instead"},
+		// A workflow named "13" wins over the workflow whose ID is 13.
+		{arg: "13", wantID: 14},
+		{arg: "14", wantID: 14},
+		{arg: "lint", wantID: 13},
+		{arg: "013", wantErr: `no workflow named "013"`},
 	}
 	for _, tt := range tests {
 		got, err := c.FindWorkflow(context.Background(), tt.arg)
