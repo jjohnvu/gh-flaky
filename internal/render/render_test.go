@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rivo/uniseg"
+
 	"github.com/jjohnvu/gh-flaky/internal/flaky"
 )
 
@@ -100,7 +102,7 @@ func TestTableNarrowTerminal(t *testing.T) {
 	out := renderTable(t, testReport(), true, 80)
 	golden(t, "table-narrow.golden", out)
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n")[2:5] {
-		if n := len([]rune(line)); n > 80 {
+		if n := uniseg.StringWidth(line); n > 80 {
 			t.Errorf("table row is %d characters wide, want at most 80: %q", n, line)
 		}
 	}
@@ -159,7 +161,7 @@ func TestTSVKeepsOneLinePerJob(t *testing.T) {
 	r := testReport()
 	r.Stats = []flaky.Stats{stats("w.yml", "odd\tname\nhere", "push", 1, 1, 0, failure(1, 1, time.Second))}
 	got := string(renderTable(t, r, false, 0))
-	if want := "odd name here\tw.yml\tpush\t1\t1\t1.0000\t1\t1\t0\n"; got != want {
+	if want := "odd name here\tw.yml\tpush\t1\t1\t1\t1\t1\t0\n"; got != want {
 		t.Errorf("TSV = %q, want %q", got, want)
 	}
 }
@@ -202,7 +204,8 @@ func TestDuration(t *testing.T) {
 		{time.Minute, "1m00s"},
 		{3*time.Minute + 20*time.Second, "3m20s"},
 		{59*time.Minute + 59*time.Second + 600*time.Millisecond, "1h00m"},
-		{time.Hour + 5*time.Minute + 59*time.Second, "1h05m"},
+		{time.Hour + 5*time.Minute + 29*time.Second, "1h05m"},
+		{time.Hour + 5*time.Minute + 30*time.Second, "1h06m"},
 		{49 * time.Hour, "49h00m"},
 	}
 	for _, tt := range tests {
@@ -230,11 +233,153 @@ func TestTruncate(t *testing.T) {
 		{"lint", 4, "lint"},
 		{"test (ubuntu)", 10, "test (u..."},
 		{"héllo wörld", 8, "héllo..."},
+		// "e" and a combining accent are one grapheme of one column.
+		{"he\u0301llo wo\u0308rld", 8, "he\u0301llo..."},
 		{"abcdef", 3, "abc"},
+		// Wide characters take two columns and are never split.
+		{"测试测试测试", 8, "测试..."},
+		{"测试测试测试", 9, "测试测..."},
+		{"🧪🧪🧪🧪🧪🧪", 7, "🧪🧪..."},
 	}
 	for _, tt := range tests {
 		if got := truncate(tt.s, tt.n); got != tt.want {
 			t.Errorf("truncate(%q, %d) = %q, want %q", tt.s, tt.n, got, tt.want)
+		}
+	}
+}
+
+func TestTruncateMiddle(t *testing.T) {
+	tests := []struct {
+		s    string
+		n    int
+		want string
+	}{
+		{"lint", 4, "lint"},
+		{"test (ubuntu, shard 1 of 4)", 16, "test (...1 of 4)"},
+		{"test (ubuntu, shard 2 of 4)", 16, "test (...2 of 4)"},
+		{"测试测试测试", 8, "测...试"},
+		{"abcdef", 3, "abc"},
+	}
+	for _, tt := range tests {
+		got := truncateMiddle(tt.s, tt.n)
+		if got != tt.want {
+			t.Errorf("truncateMiddle(%q, %d) = %q, want %q", tt.s, tt.n, got, tt.want)
+		}
+		if w := uniseg.StringWidth(got); w > tt.n {
+			t.Errorf("truncateMiddle(%q, %d) is %d columns wide", tt.s, tt.n, w)
+		}
+	}
+}
+
+func TestWideNamesKeepColumnsAligned(t *testing.T) {
+	r := testReport()
+	r.Stats = []flaky.Stats{
+		stats("ci.yml", "测试 (ubuntu)", "push", 10, 1, 0, failure(1, 1, time.Minute)),
+		stats("ci.yml", "🧪 e2e", "push", 10, 1, 0, failure(2, 1, time.Minute)),
+		stats("ci.yml", "plain", "push", 10, 1, 0, failure(3, 1, time.Minute)),
+	}
+	r.WorkflowNames = map[string]string{"ci.yml": "CI"}
+	out := string(renderTable(t, r, true, 120))
+	for _, name := range []string{"测试 (ubuntu)", "🧪 e2e"} {
+		if !strings.Contains(out, name+"  ") {
+			t.Errorf("table does not show %q whole:\n%s", name, out)
+		}
+	}
+	lines := strings.Split(out, "\n")[2:6]
+	col := -1
+	for _, line := range lines {
+		// The workflow column starts at the same terminal column on every
+		// row.
+		i := strings.Index(line, "CI")
+		if strings.HasPrefix(line, "JOB") {
+			i = strings.Index(line, "WORKFLOW")
+		}
+		at := uniseg.StringWidth(line[:i])
+		if col == -1 {
+			col = at
+		} else if at != col {
+			t.Errorf("workflow column starts at %d, want %d:\n%s", at, col, strings.Join(lines, "\n"))
+		}
+	}
+}
+
+func TestNarrowTableFitsWideNames(t *testing.T) {
+	r := testReport()
+	r.Stats = []flaky.Stats{stats("ci.yml", strings.Repeat("测试", 30), "push", 10, 1, 0, failure(1, 1, time.Minute))}
+	r.WorkflowNames = map[string]string{"ci.yml": "CI"}
+	out := strings.Split(string(renderTable(t, r, true, 80)), "\n")
+	for _, line := range out[2:4] {
+		if w := uniseg.StringWidth(line); w > 80 {
+			t.Errorf("row is %d columns wide, want at most 80: %q", w, line)
+		}
+	}
+}
+
+func TestControlCharactersCannotForgeRows(t *testing.T) {
+	r := testReport()
+	r.Stats = []flaky.Stats{stats("ci.yml", "build\r\nfake  CI  push  9 of 9\x7f\u0085\u202e", "push", 10, 1, 0, failure(1, 1, time.Minute))}
+	r.WorkflowNames = map[string]string{"ci.yml": "Lint\tx"}
+	r.Workflow = "ci.yml"
+	for _, tty := range []bool{true, false} {
+		out := string(renderTable(t, r, tty, 120))
+		if strings.ContainsAny(out, "\r\x7f\u0085\u202e") {
+			t.Errorf("output has control characters: %q", out)
+		}
+		want := 1
+		if tty {
+			want = 6 // title, blank, header, one row, blank, summary
+		}
+		if n := strings.Count(out, "\n"); n != want {
+			t.Errorf("output has %d lines, want %d: %q", n, want, out)
+		}
+	}
+}
+
+func TestRate(t *testing.T) {
+	for _, tt := range []struct {
+		flaky, commits int
+		want           string
+	}{
+		{1, 3000, "<0.1%"},
+		{1, 2000, "0.1%"},
+		{1, 3, "33.3%"},
+		{2999, 3000, ">99.9%"},
+		{3, 3, "100.0%"},
+	} {
+		if got := rate(flaky.Stats{FlakyCommits: tt.flaky, Commits: tt.commits}); got != tt.want {
+			t.Errorf("rate(%d of %d) = %q, want %q", tt.flaky, tt.commits, got, tt.want)
+		}
+	}
+}
+
+func TestJSONKeepsNamesAsWritten(t *testing.T) {
+	r := testReport()
+	r.Stats = []flaky.Stats{stats("ci.yml", "build <linux> & test", "push", 10, 1, 0, failure(1, 1, time.Minute))}
+	var b bytes.Buffer
+	if err := JSON(&b, r); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(b.String(), `"job": "build <linux> & test"`) {
+		t.Errorf("JSON escapes the job name:\n%s", b.String())
+	}
+}
+
+func TestWorkflowLabelsNeverClash(t *testing.T) {
+	r := testReport()
+	// b.yml and c.yml share a name, so both are shown by path; a.yml is
+	// named "b.yml", which would then clash with b.yml's label.
+	r.Stats = []flaky.Stats{
+		stats("a.yml", "x", "push", 1, 1, 0, failure(1, 1, time.Minute)),
+		stats("b.yml", "x", "push", 1, 1, 0, failure(2, 1, time.Minute)),
+		stats("c.yml", "x", "push", 1, 1, 0, failure(3, 1, time.Minute)),
+		stats("d.yml", "x", "push", 1, 1, 0, failure(4, 1, time.Minute)),
+	}
+	r.WorkflowNames = map[string]string{"a.yml": "b.yml", "b.yml": "Same", "c.yml": "Same", "d.yml": "Docs"}
+	got := r.workflowLabels(r.Stats)
+	want := map[string]string{"a.yml": "a.yml", "b.yml": "b.yml", "c.yml": "c.yml", "d.yml": "Docs"}
+	for path, label := range want {
+		if got[path] != label {
+			t.Errorf("label of %s = %q, want %q (all: %v)", path, got[path], label, got)
 		}
 	}
 }

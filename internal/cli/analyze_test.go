@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"flag"
 	"fmt"
@@ -33,8 +34,15 @@ type fakeAPI struct {
 	listErr   error
 	// onJobs, if set, runs before each jobs request.
 	onJobs func(runID int64)
-	// warn, if set, is passed to OnWarning during the listing.
+	// gone lists the runs whose jobs are not found, as for a run deleted
+	// after it was listed.
+	gone map[int64]bool
+	// warn, if set, is passed to OnWarning after the listing's page is
+	// processed, as a warning about a later page would be.
 	warn string
+	// wait, if set, is passed to OnWait before the second jobs request,
+	// when the progress line is on screen.
+	wait *ghapi.Wait
 
 	opts     ghapi.Options
 	queries  []ghapi.RunsQuery
@@ -43,9 +51,6 @@ type fakeAPI struct {
 
 func (f *fakeAPI) ListRuns(ctx context.Context, q ghapi.RunsQuery, visit func(ghapi.RunsPage) error) error {
 	f.queries = append(f.queries, q)
-	if f.warn != "" {
-		f.opts.OnWarning(f.warn)
-	}
 	if f.listErr != nil {
 		return f.listErr
 	}
@@ -60,24 +65,39 @@ func (f *fakeAPI) ListRuns(ctx context.Context, q ghapi.RunsQuery, visit func(gh
 		page = append(page, r)
 	}
 	slices.SortFunc(page, func(a, b ghapi.Run) int { return b.CreatedAt.Compare(a.CreatedAt) })
-	if len(page) == 0 {
-		return nil
+	if len(page) > 0 {
+		err := visit(ghapi.RunsPage{Runs: page, Since: q.Since, Until: q.Until, Reached: page[len(page)-1].CreatedAt})
+		if err != nil {
+			return err
+		}
 	}
-	return visit(ghapi.RunsPage{Runs: page, Since: q.Since, Until: q.Until, Reached: page[len(page)-1].CreatedAt})
+	if f.warn != "" {
+		f.opts.OnWarning(f.warn)
+	}
+	return nil
 }
 
 func (f *fakeAPI) ListJobs(ctx context.Context, runID int64) ([]ghapi.Job, error) {
 	f.jobCalls = append(f.jobCalls, runID)
+	if f.wait != nil && len(f.jobCalls) == 2 {
+		f.opts.OnWait(*f.wait)
+	}
 	if f.onJobs != nil {
 		f.onJobs(runID)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if f.gone[runID] {
+		return nil, fmt.Errorf("listing jobs of run %d: %w", runID, ghapi.ErrNotFound)
+	}
 	return f.jobs[runID], nil
 }
 
 func (f *fakeAPI) FindWorkflow(ctx context.Context, arg string) (ghapi.Workflow, error) {
+	if err := ctx.Err(); err != nil {
+		return ghapi.Workflow{}, err
+	}
 	for _, w := range f.workflows {
 		if arg == w.Path || arg == filepath.Base(w.Path) || arg == w.Name {
 			return w, nil
@@ -87,9 +107,11 @@ func (f *fakeAPI) FindWorkflow(ctx context.Context, arg string) (ghapi.Workflow,
 }
 
 // testDeps returns dependencies around api with a cache in a temporary
-// directory, a fixed clock, and no terminals.
+// directory, a fixed clock, and no terminals. gh's configuration is an
+// empty directory, so the user's own does not change the results.
 func testDeps(t *testing.T, api *fakeAPI) deps {
 	t.Helper()
+	t.Setenv("GH_CONFIG_DIR", t.TempDir())
 	cache := filepath.Join(t.TempDir(), "cache.db")
 	return deps{
 		resolveRepo: currentRepo,
@@ -97,9 +119,10 @@ func testDeps(t *testing.T, api *fakeAPI) deps {
 			api.opts = o
 			return api, nil
 		},
-		cachePath: func() (string, error) { return cache, nil },
-		now:       func() time.Time { return now },
-		width:     120,
+		cachePath:   func() (string, error) { return cache, nil },
+		now:         func() time.Time { return now },
+		width:       120,
+		stderrWidth: 120,
 	}
 }
 
@@ -132,8 +155,8 @@ func ghJob(id, runID int64, attempt int, name, conclusion string, started time.T
 //   - run 101: "test" failed, then passed when the failed jobs were re-run;
 //     "build" passed and was copied into attempt 2. test is flaky.
 //   - run 102: everything passed.
-//   - runs 103 and 104: "lint" failed on a pull request, and a new run on
-//     the same commit passed. lint is flaky.
+//   - runs 103 and 104: "lint" failed on a push, and a new run on the same
+//     commit passed. lint is flaky.
 //   - run 105: "test" failed on a pull request and nothing passed after:
 //     a real failure, not a flake.
 //   - run 106: a flaky "test" 40 days ago, outside the default window.
@@ -144,8 +167,8 @@ func scenario() *fakeAPI {
 		runs: []ghapi.Run{
 			ghRun(101, testWorkflow, "push", "aaa", 2, day(10)),
 			ghRun(102, testWorkflow, "push", "bbb", 1, day(9)),
-			ghRun(103, lintWorkflow, "pull_request", "ccc", 1, day(5)),
-			ghRun(104, lintWorkflow, "pull_request", "ccc", 1, day(5).Add(time.Hour)),
+			ghRun(103, lintWorkflow, "push", "ccc", 1, day(5)),
+			ghRun(104, lintWorkflow, "push", "ccc", 1, day(5).Add(time.Hour)),
 			ghRun(105, testWorkflow, "pull_request", "ddd", 1, day(2)),
 			ghRun(106, testWorkflow, "push", "eee", 2, day(40)),
 		},
@@ -227,8 +250,8 @@ func TestAnalyzeJSON(t *testing.T) {
 func TestAnalyzePiped(t *testing.T) {
 	t.Setenv("GH_HOST", "github.com")
 	res := invoke(t, context.Background(), testDeps(t, scenario()))
-	want := "test\t.github/workflows/test.yml\tpush\t1\t2\t0.5000\t1\t600\t0\n" +
-		"lint\t.github/workflows/lint.yml\tpull_request\t1\t1\t1.0000\t1\t120\t0\n"
+	want := "test\t.github/workflows/test.yml\tpush\t1\t2\t0.5\t1\t600\t0\n" +
+		"lint\t.github/workflows/lint.yml\tpush\t1\t1\t1\t1\t120\t0\n"
 	if res.code != ExitOK || res.stdout != want {
 		t.Errorf("exit %d, stdout:\n%s\nwant:\n%s", res.code, res.stdout, want)
 	}
@@ -292,8 +315,8 @@ func TestWorkflowFlag(t *testing.T) {
 	// the cache holds both now.
 	api.jobCalls = nil
 	res = invoke(t, context.Background(), d, "--workflow", "Test")
-	if strings.Contains(res.stdout, "lint") {
-		t.Errorf("Test report shows lint jobs:\n%s", res.stdout)
+	if res.code != ExitOK || !strings.Contains(res.stdout, "workflow Test") || strings.Contains(res.stdout, "lint") {
+		t.Errorf("exit %d, Test report:\n%s", res.code, res.stdout)
 	}
 
 	res = invoke(t, context.Background(), d, "--workflow", "nope.yml")
@@ -345,51 +368,196 @@ func TestInterruptedRunResumes(t *testing.T) {
 	}
 }
 
+func TestInterruptedBeforeTheSync(t *testing.T) {
+	t.Setenv("GH_HOST", "github.com")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	api := scenario()
+	d := testDeps(t, api)
+	// Ctrl-C arrives while the workflow is being looked up.
+	d.newAPI = func(_ repository.Repository, o ghapi.Options) (githubAPI, error) {
+		api.opts = o
+		cancel()
+		return api, nil
+	}
+	res := invoke(t, ctx, d, "--workflow", "lint.yml")
+	if res.code != ExitError || res.stderr != "gh flaky: interrupted\n" {
+		t.Errorf("exit %d, stderr %q", res.code, res.stderr)
+	}
+}
+
+// screen returns what a terminal shows after printing s, line by line: a
+// carriage return moves back to the start of the line, which later text
+// overwrites.
+func screen(s string) []string {
+	var lines []string
+	for _, line := range strings.Split(s, "\n") {
+		var shown []rune
+		col := 0
+		for _, r := range line {
+			if r == '\r' {
+				col = 0
+				continue
+			}
+			if col < len(shown) {
+				shown[col] = r
+			} else {
+				shown = append(shown, r)
+			}
+			col++
+		}
+		lines = append(lines, strings.TrimRight(string(shown), " "))
+	}
+	return lines
+}
+
 func TestProgressOnATerminal(t *testing.T) {
 	t.Setenv("GH_HOST", "github.com")
 	d := testDeps(t, scenario())
 	d.stderrTTY = true
 	res := invoke(t, context.Background(), d)
-	for _, want := range []string{
-		"\r\033[KSyncing octo/widgets: ",
-		"5 runs listed, 5 fetched",
-		"\r\033[KSynced 5 runs: 5 fetched, 0 from the cache\n",
-	} {
-		if !strings.Contains(res.stderr, want) {
-			t.Errorf("stderr %q does not contain %q", res.stderr, want)
-		}
+	if !strings.Contains(res.stderr, "\rSyncing octo/widgets: 100% of the window, 5 runs listed, 5 fetched") {
+		t.Errorf("stderr %q has no final progress line", res.stderr)
+	}
+	if strings.Contains(res.stderr, "\033") {
+		t.Errorf("stderr %q has escape sequences", res.stderr)
+	}
+	if got := screen(res.stderr); !slices.Equal(got, []string{"Synced 5 runs: 5 fetched, 0 from the cache", ""}) {
+		t.Errorf("terminal shows %q", got)
 	}
 
 	// The second run only lists.
 	res = invoke(t, context.Background(), d)
-	if !strings.HasSuffix(res.stderr, "Synced 5 runs: 0 fetched, 5 from the cache\n") {
+	if got := screen(res.stderr); !slices.Equal(got, []string{"Synced 5 runs: 0 fetched, 5 from the cache", ""}) {
+		t.Errorf("terminal shows %q", got)
+	}
+}
+
+func TestProgressFitsTheTerminal(t *testing.T) {
+	t.Setenv("GH_HOST", "github.com")
+	d := testDeps(t, scenario())
+	d.stderrTTY, d.stderrWidth = true, 30
+	res := invoke(t, context.Background(), d)
+	// A line as wide as the terminal wraps, and a carriage return then
+	// redraws only its last row.
+	for _, part := range strings.FieldsFunc(res.stderr, func(r rune) bool { return r == '\r' || r == '\n' }) {
+		if n := len([]rune(part)); n >= 30 && strings.HasPrefix(part, "Syncing") {
+			t.Errorf("progress line is %d columns wide on a 30-column terminal: %q", n, part)
+		}
+	}
+	if !strings.Contains(res.stderr, "\rSyncing octo/widgets: 100% o") {
 		t.Errorf("stderr %q", res.stderr)
+	}
+}
+
+func TestSyncedCountsRunsGoneFromGitHub(t *testing.T) {
+	t.Setenv("GH_HOST", "github.com")
+	api := scenario()
+	api.gone = map[int64]bool{102: true}
+	d := testDeps(t, api)
+	d.stderrTTY = true
+	res := invoke(t, context.Background(), d)
+	if got := screen(res.stderr); !slices.Equal(got, []string{"Synced 5 runs: 4 fetched, 0 from the cache, 1 no longer on GitHub", ""}) {
+		t.Errorf("terminal shows %q", got)
+	}
+
+	// Run 104 is deleted too, and is no longer listed: it is removed from
+	// the cache.
+	api.runs = slices.DeleteFunc(api.runs, func(r ghapi.Run) bool { return r.ID == 104 })
+	res = invoke(t, context.Background(), d)
+	want := "Synced 4 runs: 0 fetched, 3 from the cache, 1 no longer on GitHub, 1 removed from the cache"
+	if got := screen(res.stderr); !slices.Equal(got, []string{want, ""}) {
+		t.Errorf("terminal shows %q, want %q", got, want)
 	}
 }
 
 func TestWarningsAndWaitsAreAlwaysShown(t *testing.T) {
 	t.Setenv("GH_HOST", "github.com")
+	wait := &ghapi.Wait{Reason: "GitHub API rate limit: 49 requests left", Duration: 12 * time.Minute,
+		Until: time.Date(2026, 12, 3, 14, 5, 0, 0, time.Local)}
 	api := scenario()
 	api.warn = "more than 1000 runs were created at 2026-12-01T00:00:00Z"
+	api.wait = wait
 	res := invoke(t, context.Background(), testDeps(t, api))
-	if res.stderr != "warning: more than 1000 runs were created at 2026-12-01T00:00:00Z\n" {
-		t.Errorf("stderr %q", res.stderr)
+	want := "GitHub API rate limit: 49 requests left; waiting 12m00s, until 14:05:00\n" +
+		"warning: more than 1000 runs were created at 2026-12-01T00:00:00Z\n"
+	if res.code != ExitOK || res.stderr != want {
+		t.Errorf("exit %d, stderr %q, want %q", res.code, res.stderr, want)
 	}
 
-	var b bytes.Buffer
-	p := &progress{w: &b, repo: "octo/widgets"}
-	p.wait(ghapi.Wait{Reason: "GitHub API rate limit: 49 requests left", Duration: 12 * time.Minute,
-		Until: time.Date(2026, 12, 3, 14, 5, 0, 0, time.Local)})
-	if want := "GitHub API rate limit: 49 requests left; waiting 12m00s, until 14:05:00\n"; b.String() != want {
-		t.Errorf("wait printed %q, want %q", b.String(), want)
+	// On a terminal, a wait or a warning first clears the progress line,
+	// so the two do not run together.
+	// The reason is shorter than the progress line, which would show
+	// past its end if it were not cleared.
+	api = scenario()
+	api.wait = &ghapi.Wait{Reason: "secondary rate limit", Duration: time.Minute, Until: wait.Until}
+	api.warn = "page 3 was short"
+	d := testDeps(t, api)
+	d.stderrTTY = true
+	res = invoke(t, context.Background(), d)
+	want2 := []string{
+		"secondary rate limit; waiting 1m00s, until 14:05:00",
+		"warning: page 3 was short",
+		"Synced 5 runs: 5 fetched, 0 from the cache",
+		"",
+	}
+	if got := screen(res.stderr); !slices.Equal(got, want2) {
+		t.Errorf("terminal shows %q, want %q", got, want2)
+	}
+}
+
+func TestExpiryErrorsOnlyWarn(t *testing.T) {
+	t.Setenv("GH_HOST", "github.com")
+	d := testDeps(t, scenario())
+	invoke(t, context.Background(), d, "--days", "400")
+
+	// Make removing run 106 fail.
+	path, _ := d.cachePath()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec("CREATE TRIGGER fail BEFORE DELETE ON runs BEGIN SELECT RAISE(ABORT, 'disk on fire'); END")
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	// On a terminal, a wait first clears the progress line.
-	b.Reset()
-	p = &progress{w: &b, tty: true, repo: "octo/widgets", drawn: true}
-	p.warn("x")
-	if b.String() != "\r\033[Kwarning: x\n" {
-		t.Errorf("warn printed %q", b.String())
+	d.now = func() time.Time { return now.Add(370 * 24 * time.Hour) }
+	res := invoke(t, context.Background(), d, "--json")
+	if res.code != ExitOK || !strings.Contains(res.stdout, `"runs": 0`) {
+		t.Errorf("exit %d, stdout %q, want the report", res.code, res.stdout)
+	}
+	if !strings.HasPrefix(res.stderr, "warning: removing expired runs from the cache: ") || !strings.Contains(res.stderr, "disk on fire") {
+		t.Errorf("stderr %q, want a warning", res.stderr)
+	}
+}
+
+func TestEnterpriseHost(t *testing.T) {
+	t.Setenv("GH_HOST", "github.com")
+	api := scenario()
+	d := testDeps(t, api)
+	var host string
+	d.newAPI = func(r repository.Repository, o ghapi.Options) (githubAPI, error) {
+		host = r.Host
+		api.opts = o
+		return api, nil
+	}
+	invoke(t, context.Background(), d)
+
+	// The same owner and name on another host is another repository, with
+	// a cache of its own.
+	api.jobCalls = nil
+	var stdout, stderr bytes.Buffer
+	code := runWith(context.Background(), []string{"--repo", "ghe.example.com/octo/widgets", "--json"}, &stdout, &stderr, d)
+	if code != ExitOK || host != "ghe.example.com" {
+		t.Fatalf("exit %d, host %q, stderr %q", code, host, stderr.String())
+	}
+	if len(api.jobCalls) != 5 {
+		t.Errorf("fetched jobs of %v, want all 5 runs: the github.com cache is not this host's", api.jobCalls)
+	}
+	if !strings.Contains(stdout.String(), `"host": "ghe.example.com",`) {
+		t.Errorf("report does not name the host:\n%s", stdout.String())
 	}
 }
 
@@ -475,22 +643,31 @@ func TestRenamedWorkflowShowsThePath(t *testing.T) {
 	}
 }
 
-func TestDynamicWorkflowsAreLeftOut(t *testing.T) {
+func TestSeparateRunsCureOnlyPushes(t *testing.T) {
 	t.Setenv("GH_HOST", "github.com")
-	// Two Dependabot updates on the same commit: one fails, a different
-	// one passes. That is not a retry.
-	dependabot := ghapi.Workflow{ID: 3, Name: "Dependabot Updates", Path: "dynamic/dependabot/dependabot-updates"}
 	day := now.Add(-24 * time.Hour)
+	api := scenario()
+	// Two Dependabot updates on the same commit: one fails, a different one
+	// passes. That is not a retry.
+	dependabot := ghapi.Workflow{ID: 3, Name: "Dependabot Updates", Path: "dynamic/dependabot/dependabot-updates"}
 	a, b := ghRun(201, dependabot, "dynamic", "fff", 1, day), ghRun(202, dependabot, "dynamic", "fff", 1, day.Add(time.Hour))
 	a.Name, b.Name = "npm_and_yarn in / for ws - Update #1", "go_modules in /. - Update #2"
-	api := scenario()
-	api.runs = append(api.runs, a, b)
 	api.jobs[201] = []ghapi.Job{ghJob(2011, 201, 1, "Dependabot", "failure", day, time.Minute)}
 	api.jobs[202] = []ghapi.Job{ghJob(2021, 202, 1, "Dependabot", "success", day.Add(time.Hour), time.Minute)}
+	// A triage job that fails on one issue comment and passes on the next.
+	triage := ghapi.Workflow{ID: 5, Name: "Triage", Path: ".github/workflows/triage.yml"}
+	c, e := ghRun(203, triage, "issue_comment", "fff", 1, day), ghRun(204, triage, "issue_comment", "fff", 1, day.Add(time.Hour))
+	api.jobs[203] = []ghapi.Job{ghJob(2031, 203, 1, "label", "failure", day, time.Minute)}
+	api.jobs[204] = []ghapi.Job{ghJob(2041, 204, 1, "label", "success", day.Add(time.Hour), time.Minute)}
+	api.runs = append(api.runs, a, b, c, e)
 
 	res := invoke(t, context.Background(), testDeps(t, api), "--json")
-	if strings.Contains(res.stdout, "Dependabot") || !strings.Contains(res.stdout, `"runs": 5,`) {
-		t.Errorf("dynamic runs were analyzed:\n%s", res.stdout)
+	if res.code != ExitOK {
+		t.Fatalf("exit %d, stderr %q", res.code, res.stderr)
+	}
+	if strings.Contains(res.stdout, "Dependabot") || strings.Contains(res.stdout, `"job": "label"`) ||
+		!strings.Contains(res.stdout, `"runs": 9,`) || !strings.Contains(res.stdout, `"jobs_analyzed": 6,`) {
+		t.Errorf("want the Dependabot and triage runs analyzed and not flaky:\n%s", res.stdout)
 	}
 }
 
@@ -506,7 +683,7 @@ func TestRunWithoutAPathIsKeyedByName(t *testing.T) {
 		}},
 	}
 	res := invoke(t, context.Background(), testDeps(t, api))
-	if want := "test\tLegacy\tpush\t1\t1\t1.0000\t1\t60\t0\n"; res.stdout != want {
+	if want := "test\tLegacy\tpush\t1\t1\t1\t1\t60\t0\n"; res.stdout != want {
 		t.Errorf("stdout %q, want %q", res.stdout, want)
 	}
 }

@@ -4,6 +4,8 @@ go 1.26.7
 
 require (
 	github.com/cli/go-gh/v2 v2.17.0
+	github.com/rivo/uniseg v0.4.7
+	golang.org/x/term v0.47.0
 	modernc.org/sqlite v1.64.0
 )
 
@@ -20,10 +22,8 @@ require (
 	github.com/muesli/termenv v0.16.0 // indirect
 	github.com/ncruces/go-strftime v1.1.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
-	github.com/rivo/uniseg v0.4.7 // indirect
 	github.com/thlib/go-timezone-local v0.0.9 // indirect
 	golang.org/x/sys v0.49.0 // indirect
-	golang.org/x/term v0.47.0 // indirect
 	golang.org/x/text v0.43.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 	modernc.org/libc v1.80.1 // indirect

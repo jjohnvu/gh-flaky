@@ -94,7 +94,7 @@ func Classify(conclusion string) Outcome {
 }
 
 // Failure is a failed execution that was followed by a pass on the same
-// commit.
+// commit, in a re-run or, where RunsRepeatInput allows, in another run.
 type Failure struct {
 	JobID     int64
 	RunID     int64
@@ -219,18 +219,41 @@ func (s *Stats) add(group []Execution) {
 	}
 }
 
-// passInOtherAttempt reports whether execs holds a pass from an attempt
-// other than e's. Executions in the same attempt ran side by side, for
-// example matrix legs that share a static job name, so a pass among them is
-// not a retry of e. Groups are a handful of executions, so a linear scan per
-// failure is cheap.
+// passInOtherAttempt reports whether execs holds a pass that retried e: a
+// later or earlier attempt of e's run, or, for events whose runs on a commit
+// all test the same thing, another run. Executions in the same attempt ran
+// side by side, for example matrix legs that share a static job name, so a
+// pass among them is not a retry of e. Groups are a handful of executions,
+// so a linear scan per failure is cheap.
 func passInOtherAttempt(e Execution, execs []Execution) bool {
 	for _, o := range execs {
-		if Classify(o.Conclusion) == Pass && (o.RunID != e.RunID || o.Attempt != e.Attempt) {
+		if Classify(o.Conclusion) != Pass {
+			continue
+		}
+		if o.RunID == e.RunID && o.Attempt != e.Attempt {
+			return true
+		}
+		if o.RunID != e.RunID && RunsRepeatInput(e.Key.Event) {
 			return true
 		}
 	}
 	return false
+}
+
+// RunsRepeatInput reports whether two runs triggered by event on the same
+// commit test the same thing, so that a pass in one shows a failure in the
+// other was flaky.
+//
+// That holds for push and merge_group: the commit is exactly what ran.
+// Other events differ between runs even on one commit. A pull_request run
+// tests a merge with the base branch, which moves between runs.
+// issue_comment, issues, schedule, workflow_dispatch, workflow_run and
+// similar events run on the default branch's head with a different
+// comment, issue, input or upstream run each time, and dynamic workflows
+// (Dependabot, Copilot) do a different task in each run. For those only a
+// re-run of the same run, which replays its input, can show a flake.
+func RunsRepeatInput(event string) bool {
+	return event == "push" || event == "merge_group"
 }
 
 // compareExecutions orders executions of one commit by when they started.

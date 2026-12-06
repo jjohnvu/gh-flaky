@@ -4,8 +4,8 @@
 // The table follows gh's conventions: on a terminal it has a title, column
 // headers and a summary, and fits the terminal's width; piped, it prints
 // tab-separated rows with raw values and nothing else, so scripts can read
-// it with cut or awk. It is drawn with the standard library rather than
-// go-gh's tableprinter, which would add two modules for the same result.
+// it with cut or awk. It is drawn here rather than with go-gh's
+// tableprinter, which would add 14 modules for the same result.
 package render
 
 import (
@@ -15,7 +15,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
+	"unicode"
+
+	"github.com/rivo/uniseg"
 
 	"github.com/jjohnvu/gh-flaky/internal/flaky"
 )
@@ -50,28 +52,35 @@ func (r Report) flakyJobs() []flaky.Stats {
 }
 
 // workflowLabels returns how to show each workflow: its name, or its path
-// when another flaky job's workflow has the same name, since workflow names
-// are not unique.
+// when that name would not tell it apart from another flaky job's workflow,
+// since workflow names are not unique. Paths are unique, so replacing
+// clashing labels with paths until none clash ends.
 func (r Report) workflowLabels(jobs []flaky.Stats) map[string]string {
-	paths := map[string]map[string]bool{}
-	for _, s := range jobs {
-		name := r.workflowName(s.Key.Workflow)
-		if paths[name] == nil {
-			paths[name] = map[string]bool{}
-		}
-		paths[name][s.Key.Workflow] = true
-	}
 	labels := map[string]string{}
 	for _, s := range jobs {
-		path := s.Key.Workflow
-		name := r.workflowName(path)
-		if len(paths[name]) > 1 {
-			labels[path] = path
-		} else {
-			labels[path] = name
+		labels[s.Key.Workflow] = r.workflowName(s.Key.Workflow)
+	}
+	for {
+		paths := map[string][]string{}
+		for path, label := range labels {
+			paths[label] = append(paths[label], path)
+		}
+		changed := false
+		for label, ps := range paths {
+			if len(ps) < 2 {
+				continue
+			}
+			for _, path := range ps {
+				if path != label {
+					labels[path] = path
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			return labels
 		}
 	}
-	return labels
 }
 
 func (r Report) workflowName(path string) string {
@@ -121,6 +130,10 @@ func Table(w io.Writer, r Report, tty bool, width int) error {
 	t := table{
 		header: []string{"JOB", "WORKFLOW", "EVENT", "FLAKY", "RATE", "RERUNS", "WASTED", "PASS-FAIL"},
 		right:  []bool{false, false, false, true, true, true, true, true},
+		// Matrix legs differ at the end of their names, as in "test
+		// (ubuntu, shard 1)" and "test (ubuntu, shard 2)", so job names are
+		// cut in the middle.
+		middle: []bool{true, false, false, false, false, false, false, false},
 	}
 	for _, s := range jobs {
 		t.rows = append(t.rows, []string{
@@ -128,7 +141,7 @@ func Table(w io.Writer, r Report, tty bool, width int) error {
 			labels[s.Key.Workflow],
 			s.Key.Event,
 			fmt.Sprintf("%s of %s", Count(s.FlakyCommits), Count(s.Commits)),
-			fmt.Sprintf("%.1f%%", 100*s.FlakeRate()),
+			rate(s),
 			Count(len(s.Failures)),
 			Duration(s.Wasted),
 			Count(s.PassThenFail),
@@ -151,18 +164,33 @@ func Table(w io.Writer, r Report, tty bool, width int) error {
 	return err
 }
 
+// rate formats the flake rate with one decimal. A rate that rounds to 0%
+// or 100% but is neither shows as "<0.1%" or ">99.9%", so that a job that
+// was flaky once in thousands of commits does not read as never flaky.
+func rate(s flaky.Stats) string {
+	pct := 100 * s.FlakeRate()
+	switch {
+	case s.FlakyCommits > 0 && pct < 0.05:
+		return "<0.1%"
+	case s.FlakyCommits < s.Commits && pct >= 99.95:
+		return ">99.9%"
+	}
+	return fmt.Sprintf("%.1f%%", pct)
+}
+
 // tsv prints one tab-separated line per flaky job, with raw values: job,
 // workflow path, event, flaky commits, commits, flake rate, flaky reruns,
-// wasted seconds, pass-then-fail commits.
+// wasted seconds, pass-then-fail commits. The flake rate is printed in
+// full, as JSON prints it.
 func tsv(w io.Writer, r Report, jobs []flaky.Stats) error {
 	for _, s := range jobs {
 		fields := []string{
-			tsvField(s.Key.Name),
-			tsvField(s.Key.Workflow),
-			tsvField(s.Key.Event),
+			clean(s.Key.Name),
+			clean(s.Key.Workflow),
+			clean(s.Key.Event),
 			strconv.Itoa(s.FlakyCommits),
 			strconv.Itoa(s.Commits),
-			strconv.FormatFloat(s.FlakeRate(), 'f', 4, 64),
+			strconv.FormatFloat(s.FlakeRate(), 'f', -1, 64),
 			strconv.Itoa(len(s.Failures)),
 			strconv.FormatInt(int64(s.Wasted.Seconds()), 10),
 			strconv.Itoa(s.PassThenFail),
@@ -174,11 +202,15 @@ func tsv(w io.Writer, r Report, jobs []flaky.Stats) error {
 	return nil
 }
 
-// tsvField keeps a value on one field: job names are free text and may hold
-// tabs or newlines.
-func tsvField(s string) string {
+// clean replaces control characters with spaces. Job and workflow names
+// come from workflow files anyone can write, in a pull request from a fork
+// for example. A tab or newline would split a field or a row, a carriage
+// return would let a name overwrite its own row on a terminal, and a
+// bidirectional override would show the row's text in another order.
+// go-gh already replaces escape sequences in API responses with "^[".
+func clean(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r == '\t' || r == '\n' || r == '\r' {
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
 			return ' '
 		}
 		return r
@@ -186,9 +218,12 @@ func tsvField(s string) string {
 }
 
 // table lays out columns separated by two spaces, numbers right-aligned.
+// Widths are terminal columns: a CJK character or an emoji takes two.
 type table struct {
 	header []string
 	right  []bool
+	// middle marks the columns cut in the middle rather than at the end.
+	middle []bool
 	rows   [][]string
 }
 
@@ -199,10 +234,18 @@ const gap = 2
 // minColumn characters, so a very narrow terminal gets a wider table rather
 // than an unreadable one.
 func (t table) write(w io.Writer, width int, shrink []int) error {
-	widths := make([]int, len(t.header))
+	rows := make([][]string, 0, len(t.rows)+1)
 	for _, row := range append([][]string{t.header}, t.rows...) {
+		cells := make([]string, len(row))
 		for i, cell := range row {
-			widths[i] = max(widths[i], utf8.RuneCountInString(cell))
+			cells[i] = clean(cell)
+		}
+		rows = append(rows, cells)
+	}
+	widths := make([]int, len(t.header))
+	for _, row := range rows {
+		for i, cell := range row {
+			widths[i] = max(widths[i], uniseg.StringWidth(cell))
 		}
 	}
 	total := gap * (len(widths) - 1)
@@ -218,11 +261,15 @@ func (t table) write(w io.Writer, width int, shrink []int) error {
 		total -= cut
 	}
 
-	for _, row := range append([][]string{t.header}, t.rows...) {
+	for _, row := range rows {
 		var b strings.Builder
 		for i, cell := range row {
-			cell = truncate(cell, widths[i])
-			pad := strings.Repeat(" ", widths[i]-utf8.RuneCountInString(cell))
+			if t.middle[i] {
+				cell = truncateMiddle(cell, widths[i])
+			} else {
+				cell = truncate(cell, widths[i])
+			}
+			pad := strings.Repeat(" ", widths[i]-uniseg.StringWidth(cell))
 			switch {
 			case t.right[i]:
 				b.WriteString(pad + cell)
@@ -244,16 +291,68 @@ func (t table) write(w io.Writer, width int, shrink []int) error {
 
 const minColumn = 10
 
-// truncate shortens s to n characters, ending in "..." when it cuts.
+// truncate shortens s to at most n columns, ending in "..." when it cuts.
+// It cuts between graphemes, so an accent or an emoji is never split.
 func truncate(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
+	if uniseg.StringWidth(s) <= n {
 		return s
 	}
 	if n <= 3 {
-		return string(r[:n])
+		return Clip(s, n)
 	}
-	return string(r[:n-3]) + "..."
+	return Clip(s, n-3) + "..."
+}
+
+// truncateMiddle shortens s to at most n columns, keeping its start and end
+// around "..." when it cuts. The end gets the odd column: it is where matrix
+// legs differ.
+func truncateMiddle(s string, n int) string {
+	if uniseg.StringWidth(s) <= n {
+		return s
+	}
+	if n <= 3 {
+		return Clip(s, n)
+	}
+	keep := n - 3
+	return Clip(s, keep/2) + "..." + tail(s, keep-keep/2)
+}
+
+// Clip returns the longest start of s that fits in n terminal columns,
+// cutting between graphemes.
+func Clip(s string, n int) string {
+	used, end := 0, 0
+	state := -1
+	for rest := s; rest != ""; {
+		var cluster string
+		var w int
+		cluster, rest, w, state = uniseg.FirstGraphemeClusterInString(rest, state)
+		if used+w > n {
+			break
+		}
+		used += w
+		end += len(cluster)
+	}
+	return s[:end]
+}
+
+// tail returns the longest end of s that fits in n columns.
+func tail(s string, n int) string {
+	var clusters []string
+	var widths []int
+	state := -1
+	for rest := s; rest != ""; {
+		var cluster string
+		var w int
+		cluster, rest, w, state = uniseg.FirstGraphemeClusterInString(rest, state)
+		clusters = append(clusters, cluster)
+		widths = append(widths, w)
+	}
+	used, start := 0, len(s)
+	for i := len(clusters) - 1; i >= 0 && used+widths[i] <= n; i-- {
+		used += widths[i]
+		start -= len(clusters[i])
+	}
+	return s[start:]
 }
 
 // The JSON output. Field names are part of the interface: add fields, but
@@ -341,11 +440,15 @@ func JSON(w io.Writer, r Report) error {
 	}
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
+	// Job names are printed as written: "<" and "&" need no escaping
+	// outside HTML.
+	enc.SetEscapeHTML(false)
 	return enc.Encode(out)
 }
 
 // Duration formats d compactly for people: "45s", "3m20s", "1h05m". Hours
-// drop the seconds, which no longer matter at that scale.
+// drop the seconds, which no longer matter at that scale. Each form rounds
+// to its last unit.
 func Duration(d time.Duration) string {
 	d = d.Round(time.Second)
 	switch {
@@ -354,6 +457,7 @@ func Duration(d time.Duration) string {
 	case d < time.Hour:
 		return fmt.Sprintf("%dm%02ds", int(d.Minutes()), int(d.Seconds())%60)
 	default:
+		d = d.Round(time.Minute)
 		return fmt.Sprintf("%dh%02dm", int(d.Hours()), int(d.Minutes())%60)
 	}
 }
