@@ -68,8 +68,9 @@ Facts the design depends on, checked against live data:
 - `run_started_at` on a run is when its **latest** attempt started, not the
   first. Timing comes from jobs instead.
 - Workflow names are not unique: nodejs/node has two workflows named "Cross
-  build Perfetto tools". `--workflow` matches the name, the path or the file
-  name, and asks for the file name when a name matches more than one.
+  build Perfetto tools". `--workflow` matches the path, the file name, the
+  name or the ID, in that order, then the name ignoring case, so `ci` finds
+  "CI". It asks for the file name when a name matches more than one.
 - "Re-run failed jobs" **copies** the jobs that already passed into the new
   attempt. A copy has a new job ID but the same name, conclusion,
   `started_at` and `completed_at` as the original. Copies are removed before

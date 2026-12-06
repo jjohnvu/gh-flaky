@@ -24,7 +24,7 @@ gh flaky --workflow ci.yml --json
 |---|---|---|
 | `-R`, `--repo` | current repo | repository to analyze, as `[HOST/]OWNER/NAME` |
 | `--days` | `30` | look back this many days (max 400) |
-| `--workflow` | all | only analyze this workflow, by name, path or file name (use the file name if two workflows share a name) |
+| `--workflow` | all | only analyze this workflow, by name, path, file name or ID; a name that matches no workflow exactly is matched ignoring case (use the file name if two workflows share a name) |
 | `--json` | off | print the report as JSON |
 | `--refresh` | off | ignore the local cache and fetch everything again |
 
