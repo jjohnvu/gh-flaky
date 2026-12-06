@@ -68,8 +68,10 @@ Facts the design depends on, checked against live data:
   first. Timing comes from jobs instead.
 - Workflow names are not unique: nodejs/node has two workflows named "Cross
   build Perfetto tools". `--workflow` matches the path, the file name, the
-  name or the ID, in that order, then the name ignoring case, so `ci` finds
-  "CI". It asks for the file name when a name matches more than one.
+  name or the ID, in that order, then the file name and the name ignoring
+  case, so `CI.YML` finds `ci.yml` and `ci` finds "CI". It asks for the
+  file name when a name matches more than one, and for the path when a file
+  name does.
 - "Re-run failed jobs" **copies** the jobs that already passed into the new
   attempt. A copy has a new job ID but the same name, conclusion,
   `started_at` and `completed_at` as the original. Copies are removed before
