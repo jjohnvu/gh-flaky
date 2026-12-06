@@ -277,18 +277,22 @@ token can no longer see. The run is counted as missing and left out of the
 listing, so a listing that completes removes it, and one that fails because
 access was lost leaves the cache as it was.
 
-Two cases remove runs that still exist. Both are rare, and the next sync
-fetches the runs again:
+Two other listings remove nothing, because a run's absence from them proves
+nothing:
 
-- When more than 1,000 runs share one second, the listing keeps the newest
-  1,000 and warns. Cached runs from that second that it could not list are
-  removed.
-- If GitHub briefly returns an empty run list for a window that has runs,
-  the listing looks complete and every cached run in the window is
-  removed.
+- When more than 1,000 runs share one second, GitHub returns only the
+  newest 1,000 of them. The listing warns and reports itself incomplete, so
+  cached runs from that second are not removed.
+- When GitHub lists no runs at all for a window the cache holds runs in.
+  An empty answer that turns out to be wrong would otherwise empty the
+  window.
 
-Fixing them needs ghapi to report a listing it knows is incomplete, which is
-left for later.
+Either way gh-flaky warns that it kept cached runs GitHub did not list. The
+cost is that a window whose runs were all deleted keeps them in the cache,
+and in the report, until a later listing of the window finds at least one
+run or they pass the 400-day limit. Removing runs that still exist would be
+worse: the report would silently lose their failures until a sync fetched
+them again.
 
 Conditional requests with ETags would not help the listing as designed. A
 `304` is free, but the run list query names its window to the second, so the
@@ -396,7 +400,7 @@ standard `testing` package.
   calls it makes, so its tests use a fake that pages runs and counts jobs
   requests, with a real cache. A second sync with no changes makes no jobs
   requests; a sync that fails partway resumes with the runs it had not
-  saved.
+  saved; listings that fail, are incomplete or are empty remove nothing.
 - `render`: golden files for the terminal table, a narrow terminal, the
   piped rows and JSON (`go test ./internal/render -update` rewrites them),
   and tests for wide characters, control characters in names, the rate at
