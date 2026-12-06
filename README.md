@@ -4,8 +4,6 @@
 
 A [GitHub CLI](https://cli.github.com/) extension that finds flaky CI jobs in a repository: jobs that fail and then pass on the **same commit**, and how much CI time they waste.
 
-> Status: early development, before v1.
-
 ## Install
 
 ```sh
