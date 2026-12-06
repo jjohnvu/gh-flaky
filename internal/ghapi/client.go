@@ -423,13 +423,9 @@ func (c *Client) retryDelay(err *api.HTTPError, attempt int) (Wait, bool) {
 
 	switch err.StatusCode {
 	case http.StatusForbidden, http.StatusTooManyRequests:
-		if s, convErr := strconv.ParseInt(err.Headers.Get("Retry-After"), 10, 64); convErr == nil && s >= 0 {
-			d := maxWait
-			if s < int64(maxWait/time.Second) {
-				// Never retry at once, even when told to.
-				d = max(time.Duration(s)*time.Second, time.Second)
-			}
-			return c.wait(secondary, d), true
+		if d, ok := c.retryAfter(err.Headers); ok {
+			// Never retry at once, even when told to.
+			return c.wait(secondary, max(d, time.Second)), true
 		}
 		if err.Headers.Get("X-RateLimit-Remaining") == "0" {
 			const exhausted = "GitHub API rate limit exhausted"
@@ -455,6 +451,34 @@ func (c *Client) retryDelay(err *api.HTTPError, attempt int) (Wait, bool) {
 	default:
 		return Wait{}, false
 	}
+}
+
+// retryAfter returns the wait a Retry-After header asks for, at most
+// maxWait. The header holds either a number of seconds or an HTTP date. A
+// date is measured from the response's Date header when there is one, as
+// the quota's reset is, so a wrong local clock does not change the wait; a
+// date that has passed gives zero or less. ok is false when the header is
+// missing or invalid.
+func (c *Client) retryAfter(h http.Header) (d time.Duration, ok bool) {
+	v := h.Get("Retry-After")
+	if s, err := strconv.ParseInt(v, 10, 64); err == nil {
+		if s < 0 {
+			return 0, false
+		}
+		if s >= int64(maxWait/time.Second) {
+			return maxWait, true
+		}
+		return time.Duration(s) * time.Second, true
+	}
+	at, err := http.ParseTime(v)
+	if err != nil {
+		return 0, false
+	}
+	now := c.clock.Now()
+	if date, err := http.ParseTime(h.Get("Date")); err == nil {
+		now = date
+	}
+	return min(at.Sub(now), maxWait), true
 }
 
 // backoff returns base * 2^attempt, capped at limit.

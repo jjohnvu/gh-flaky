@@ -314,7 +314,8 @@ and 1,500 job requests.
   of margin. A reset time, `Date` header or `Retry-After` that would mean
   more is capped.
 - `429` or `403` with `Retry-After`: wait that many seconds, at least one,
-  and retry.
+  and retry. GitHub sends seconds, but HTTP allows a date too; a date is
+  measured from the `Date` header, like the reset time.
 - `403` or `429` with `X-RateLimit-Remaining: 0`: wait for the reset and
   retry. If the response has no reset time, an earlier one is not trusted;
   the client backs off as below.
