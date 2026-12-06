@@ -800,6 +800,87 @@ func TestListRunsExactlyTheCapInOneQuery(t *testing.T) {
 	}
 }
 
+func TestListRunsEmptyRequeryIsIncomplete(t *testing.T) {
+	since := t0.Add(-10 * 24 * time.Hour)
+	sim := newRunList(t, 1000)
+	for i := range 2500 {
+		sim.add(since.Add(time.Duration(i) * 345 * time.Second))
+	}
+	// GitHub answers every query after the first with nothing, though each
+	// covers a second the first query returned runs from.
+	until := t0.Format(time.RFC3339)
+	c := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Query().Get("created"), ".."+until) {
+			writeJSON(w, http.StatusOK, `{"total_count":0,"workflow_runs":[]}`)
+			return
+		}
+		sim.ServeHTTP(w, r)
+	}), Options{})
+
+	runs, _, complete, err := collectRuns(context.Background(), c, RunsQuery{Since: since, Until: t0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1000 || complete {
+		t.Errorf("got %d runs, complete = %v; want the first query's 1000 and an incomplete listing", len(runs), complete)
+	}
+}
+
+func TestListRunsDeletionWhilePagingIsIncomplete(t *testing.T) {
+	sim := newRunList(t, 1000)
+	for i := range 250 {
+		sim.add(t0.Add(time.Duration(i) * time.Minute))
+	}
+	// Deleting a run on the first page after it is read shifts the run
+	// that would have started page 2 onto page 1.
+	deleted := false
+	sim.afterPage = func(s *runList) {
+		if !deleted {
+			deleted = true
+			s.runs = slices.DeleteFunc(s.runs, func(r simRun) bool { return r.id == 240 })
+		}
+	}
+	c := newTestClient(t, sim, Options{})
+
+	runs, _, complete, err := collectRuns(context.Background(), c, RunsQuery{Since: t0, Until: t0.Add(250 * time.Minute)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[int64]bool{}
+	for _, r := range runs {
+		got[r.ID] = true
+	}
+	if got[150] {
+		t.Fatal("run 150 was listed; the deletion no longer hides a run, so this test checks nothing")
+	}
+	if complete {
+		t.Error("listing reported complete, but run 150 was skipped")
+	}
+}
+
+func TestListRunsCountAboveRunsUnderTheCap(t *testing.T) {
+	// GitHub counts 5 runs but returns 3, all in one second and far below
+	// the cap. That is not a crowded second, so there is no warning, but
+	// the listing cannot be trusted to be complete.
+	c := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Query().Get("created"), ".."+t0.Format(time.RFC3339)) {
+			at := t0.Format(time.RFC3339)
+			writeJSON(w, http.StatusOK, fmt.Sprintf(`{"total_count":5,"workflow_runs":[
+				{"id":3,"created_at":%[1]q},{"id":2,"created_at":%[1]q},{"id":1,"created_at":%[1]q}]}`, at))
+			return
+		}
+		writeJSON(w, http.StatusOK, `{"total_count":0,"workflow_runs":[]}`)
+	}), Options{OnWarning: func(m string) { t.Errorf("unexpected warning %q", m) }})
+
+	runs, _, complete, err := collectRuns(context.Background(), c, RunsQuery{Since: t0.Add(-time.Hour), Until: t0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 3 || complete {
+		t.Errorf("got %d runs, complete = %v; want 3 and an incomplete listing", len(runs), complete)
+	}
+}
+
 func TestListRunsStopsOnVisitError(t *testing.T) {
 	sim := newRunList(t, 1000)
 	for i := range 250 {

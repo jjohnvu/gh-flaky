@@ -483,7 +483,7 @@ func TestRunsNotListedAreKept(t *testing.T) {
 	api.runs = slices.DeleteFunc(api.runs, func(r ghapi.Run) bool { return r.ID == 104 })
 	api.incomplete = true
 	res := invoke(t, context.Background(), d)
-	want := "warning: kept 1 cached run that GitHub did not list, since its listing may be incomplete\n"
+	want := "warning: kept 1 cached run that GitHub did not return, since its answer may be incomplete\n"
 	if res.code != ExitOK || res.stderr != want {
 		t.Errorf("exit %d, stderr %q, want %q", res.code, res.stderr, want)
 	}

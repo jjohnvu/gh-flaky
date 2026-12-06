@@ -603,6 +603,25 @@ func TestPruneErrorStopsTheSync(t *testing.T) {
 	}
 }
 
+func TestEveryRunMissingKeepsTheWindow(t *testing.T) {
+	api := newFake(3)
+	repo := newRepo(t)
+	sync(t, api, repo, Options{Query: day})
+
+	// The list still names every run, but every jobs request now returns
+	// 404, as it does once the token loses access.
+	for id := range api.jobs {
+		api.jobErr[id] = ghapi.ErrNotFound
+	}
+	st := sync(t, api, repo, Options{Query: day, Refresh: true})
+	if want := (Stats{Listed: 3, Missing: 3, Unverified: 3}); st != want {
+		t.Errorf("Stats = %+v, want %+v", st, want)
+	}
+	if got := cachedIDs(t, repo, day); len(got) != 3 {
+		t.Errorf("cached runs %v, want all 3 kept", got)
+	}
+}
+
 func TestUnverifiedCountErrorStopsTheSync(t *testing.T) {
 	api := newFake(2)
 	repo := newRepo(t)
